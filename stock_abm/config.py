@@ -1,0 +1,81 @@
+"""实验的初始条件，以及每一步可传给策略的外部环境。"""
+
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class MarketRules:
+    """按主体限制最大净空头股数；可用基点限制每步允许申报的价格。"""
+
+    allow_short: bool = False
+    max_short_shares: int = 0
+    price_limit_bps: int | None = None
+
+    def __post_init__(self) -> None:
+        if type(self.allow_short) is not bool:
+            raise ValueError("allow_short 必须是布尔值")
+        if type(self.max_short_shares) is not int or self.max_short_shares < 0:
+            raise ValueError("max_short_shares 必须是非负整数")
+        if self.allow_short and self.max_short_shares == 0:
+            raise ValueError("启用做空时 max_short_shares 必须为正整数")
+        if self.price_limit_bps is not None and (
+            type(self.price_limit_bps) is not int or self.price_limit_bps < 0
+        ):
+            raise ValueError("price_limit_bps 必须为 None 或非负整数")
+
+    @property
+    def min_shares(self) -> int:
+        """每名主体允许的净持仓下限（股）。"""
+        return -self.max_short_shares if self.allow_short else 0
+
+    def price_bounds(self, reference_cents: int) -> tuple[int, int] | None:
+        """根据步初参考价计算可申报的整数分闭区间。1 基点 = 1/10000。"""
+        if type(reference_cents) is not int or reference_cents <= 0:
+            raise ValueError("参考价必须为正整数分")
+        if self.price_limit_bps is None:
+            return None
+        # 把最大变动金额向下取整，确保上下边界均在配置的百分比以内。
+        change_cents = reference_cents * self.price_limit_bps // 10_000
+        return max(1, reference_cents - change_cents), reference_cents + change_cents
+
+
+@dataclass(frozen=True)
+class Environment:
+    """signal 的单位为百分点，正值会提高规则投资者的目标股票仓位。"""
+
+    signal: int = 0
+
+    def __post_init__(self) -> None:
+        if type(self.signal) is not int:
+            raise ValueError("外部环境信号必须是整数百分点")
+
+
+@dataclass(frozen=True)
+class Config:
+    """现金和价格以分计，股数以一股计，各主体起点相同。"""
+
+    seed: int = 42
+    steps: int = 100
+    num_agents: int = 10
+    initial_cash_cents: int = 100_000
+    initial_shares: int = 100
+    initial_price_cents: int = 1_000
+    asset_id: str = "STK1"
+    rules: MarketRules = MarketRules()
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.rules, MarketRules):
+            raise ValueError("rules 必须是 MarketRules 实例")
+        if not isinstance(self.asset_id, str) or not self.asset_id.strip():
+            raise ValueError("股票编号必须是非空字符串")
+        for name, minimum in (
+            ("seed", 0),
+            ("steps", 0),
+            ("num_agents", 1),
+            ("initial_cash_cents", 0),
+            ("initial_shares", 0),
+            ("initial_price_cents", 1),
+        ):
+            value = getattr(self, name)
+            if type(value) is not int or value < minimum:
+                raise ValueError(f"{name} 必须是大于或等于 {minimum} 的整数")

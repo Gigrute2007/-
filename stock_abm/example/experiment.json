@@ -1,0 +1,38 @@
+{
+  "experiment_id": "baseline-42",
+  "config": {
+    "seed": 42,
+    "steps": 100,
+    "num_agents": 10,
+    "initial_cash_cents": 100000,
+    "initial_shares": 100,
+    "initial_price_cents": 1000,
+    "asset_id": "STK1",
+    "rules": {
+      "allow_short": false,
+      "max_short_shares": 0,
+      "price_limit_bps": null
+    }
+  },
+  "strategy_by_agent": {
+    "1": "RandomStrategy",
+    "2": "RuleStrategy",
+    "3": "RandomStrategy",
+    "4": "RuleStrategy",
+    "5": "RandomStrategy",
+    "6": "RuleStrategy",
+    "7": "RandomStrategy",
+    "8": "RuleStrategy",
+    "9": "RandomStrategy",
+    "10": "RuleStrategy"
+  },
+  "environment": {
+    "signal": 0
+  },
+  "python": "3.12.16",
+  "packages": {
+    "numpy": "2.4.4",
+    "pandas": "3.0.2",
+    "matplotlib": "3.10.9"
+  }
+}
