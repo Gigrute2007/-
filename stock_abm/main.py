@@ -1,15 +1,12 @@
 """命令行入口。在本项目目录执行 python main.py 即可运行基准实验。"""
 
 import argparse
-import json
-import platform
-from dataclasses import asdict
-from importlib.metadata import version
+from importlib.util import find_spec
 from pathlib import Path
 
 from config import Config, MarketRules
-from dataset import build_tables, export_tables
-from simulation import default_strategy, fixed_environment, run_simulation
+from dataset import export_experiment_metadata, export_tables, tables_from_result
+from simulation import default_strategy, run_simulation, shock_environment
 
 
 def main() -> None:
@@ -18,6 +15,10 @@ def main() -> None:
     parser.add_argument("--steps", type=int, default=defaults.steps, help="离散时间步数")
     parser.add_argument("--seed", type=int, default=defaults.seed, help="非负整数随机种子")
     parser.add_argument("--agents", type=int, default=defaults.num_agents, help="投资者人数")
+    parser.add_argument("--arrival-mode", choices=("fixed", "random"), default=defaults.arrival_mode,
+                        help="固定按编号入簿，或每步重新随机排列")
+    parser.add_argument("--signal", type=int, default=0, help="外部信号（百分点）")
+    parser.add_argument("--shock-start", type=int, default=0, help="从此决策时点起施加信号")
     parser.add_argument("--allow-short", action="store_true", default=defaults.rules.allow_short,
                         help="允许卖空，须同时用 --max-short-shares 指定正整数上限")
     parser.add_argument("--max-short-shares", type=int, default=defaults.rules.max_short_shares,
@@ -31,32 +32,28 @@ def main() -> None:
     try:
         rules = MarketRules(allow_short=args.allow_short, max_short_shares=args.max_short_shares,
                             price_limit_bps=args.price_limit_bps)
-        config = Config(steps=args.steps, seed=args.seed, num_agents=args.agents, rules=rules)
-        result = run_simulation(config, args.experiment_id)
+        config = Config(steps=args.steps, seed=args.seed, num_agents=args.agents, rules=rules,
+                        arrival_mode=args.arrival_mode)
+        if args.shock_start > config.steps or (args.signal and args.shock_start == config.steps):
+            raise ValueError("冲击须在最后一次决策时点或之前开始")
+        result = run_simulation(config, args.experiment_id,
+                                environment_at=shock_environment(args.shock_start, args.signal))
     except ValueError as error:
         parser.error(str(error))
 
-    events, states, transitions = build_tables(
-        result.states, result.actions, result.events, result.environments, result.experiment_id,
-        rules=result.rules,
-    )
+    events, states, transitions = tables_from_result(result)
     export_tables(events, states, transitions, args.output)
-    if not args.no_plots:
+    if not args.no_plots and find_spec("matplotlib") is None:
+        print("未安装 Matplotlib，已跳过绘图，全部数据照常导出。")
+    elif not args.no_plots:
         from visualization import plot_results
 
         plot_results(events, states, args.output)
     # 在 CSV 旁保存复现实验所用的参数、软件版本和决策规则。
-    metadata = {
-        "experiment_id": result.experiment_id,
-        "config": asdict(config),
-        "strategy_by_agent": {str(i): type(default_strategy(i)).__name__
-                              for i in range(1, config.num_agents + 1)},
-        "environment": asdict(fixed_environment(0)),
-        "python": platform.python_version(),
-        "packages": {name: version(name) for name in ("numpy", "pandas", "matplotlib")},
-    }
-    (args.output / "experiment.json").write_text(
-        json.dumps(metadata, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    export_experiment_metadata(
+        args.output, config, result.experiment_id,
+        {str(i): type(default_strategy(i)).__name__ for i in range(1, config.num_agents + 1)},
+        {"signal": args.signal, "shock_start": args.shock_start},
     )
     cash_error = (states["total_cash_cents"] - states.at[0, "total_cash_cents"]).abs().max()
     share_error = (states["total_shares"] - states.at[0, "total_shares"]).abs().max()

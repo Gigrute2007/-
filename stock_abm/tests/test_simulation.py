@@ -11,18 +11,53 @@ import numpy as np
 import pandas as pd
 
 from config import Config, Environment, MarketRules
-from dataset import JSON_COLUMNS, build_tables, export_tables, supervised_xy
+from dataset import JSON_COLUMNS, build_tables, export_tables, supervised_xy, tables_from_result
 from order import Action, Side
 from simulation import SimulationResult, run_simulation
 from strategy import DecisionView, RuleStrategy
 
 
 def tables(result: SimulationResult) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
-    return build_tables(result.states, result.actions, result.events, result.environments,
-                        result.experiment_id, rules=result.rules)
+    return tables_from_result(result)
 
 
 class SimulationTests(unittest.TestCase):
+    def test_shuffle_has_an_independent_stream_and_records_every_rank(self) -> None:
+        class DrawOnly:
+            def decide(self, view: DecisionView, rng: np.random.Generator) -> Action:
+                # 固定报价，隔离成交后账户和价格的反馈，只比较各主体抽到的随机数。
+                return Action(Side.BUY if view.agent_id % 2 else Side.SELL,
+                              100, int(rng.integers(1, 5)))
+
+        config = Config(steps=12, num_agents=5)
+        fixed = run_simulation(config, strategy_factory=lambda _: DrawOnly())
+        shuffled = replace(config, arrival_mode="random")
+        result = run_simulation(shuffled, strategy_factory=lambda _: DrawOnly())
+        self.assertEqual(result, run_simulation(shuffled, strategy_factory=lambda _: DrawOnly()))
+        self.assertEqual(fixed.actions, result.actions)
+        self.assertNotEqual(fixed.arrival_orders, result.arrival_orders)
+        events, _, transitions = tables(result)
+        for t, sequence in enumerate(result.arrival_orders):
+            ranks = [transitions.at[t, f"arrival_rank_a{i}"] for i in sequence]
+            self.assertEqual(ranks, [1, 2, 3, 4, 5])
+            submitted = events.loc[(events.timestamp == t + 1) &
+                                   events.event_type.str.endswith("_submitted"), "agent_id"]
+            self.assertEqual(tuple(submitted), sequence)
+        self.assertTrue(transitions.arrival_mode.eq("random").all())
+        x, _ = supervised_xy(transitions)
+        self.assertFalse(any(c.startswith("arrival_") for c in x))
+
+    def test_random_order_cannot_be_fabricated_or_mislabeled(self) -> None:
+        with self.assertRaises(ValueError):
+            Config(arrival_mode="unknown")
+        result = run_simulation(Config(num_agents=2, steps=1))
+        inputs = (result.states, result.actions, result.events, result.environments, "unit")
+        with self.assertRaises(ValueError):
+            build_tables(*inputs, arrival_mode="random")
+        for sequence in [(2, 1), (1, 1), (True, 2)]:
+            with self.assertRaises(ValueError):
+                build_tables(*inputs, arrival_mode="fixed", arrival_orders=[sequence])
+
     def test_seed_reproduces_actions_events_states_and_tables(self) -> None:
         config = Config(steps=30)
         first = run_simulation(config)

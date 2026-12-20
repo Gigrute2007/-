@@ -1,6 +1,10 @@
 """实验的初始条件，以及每一步可传给策略的外部环境。"""
 
 from dataclasses import dataclass
+from typing import Literal
+
+
+ArrivalMode = Literal["fixed", "random"]
 
 
 @dataclass(frozen=True)
@@ -62,10 +66,13 @@ class Config:
     initial_price_cents: int = 1_000
     asset_id: str = "STK1"
     rules: MarketRules = MarketRules()
+    arrival_mode: ArrivalMode = "fixed"
 
     def __post_init__(self) -> None:
         if not isinstance(self.rules, MarketRules):
             raise ValueError("rules 必须是 MarketRules 实例")
+        if self.arrival_mode not in ("fixed", "random"):
+            raise ValueError("arrival_mode 必须为 fixed 或 random")
         if not isinstance(self.asset_id, str) or not self.asset_id.strip():
             raise ValueError("股票编号必须是非空字符串")
         for name, minimum in (

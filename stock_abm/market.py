@@ -1,5 +1,6 @@
 """单股票市场的状态转移规则。价格、现金和成交额的单位都是分。"""
 
+from collections.abc import Sequence
 from math import isfinite
 from numbers import Integral
 
@@ -80,19 +81,27 @@ class Market:
             state[f"a{agent.agent_id}_shares"] = agent.shares
         return state
 
-    def step(self, actions: dict[int, Action], environment: Environment) -> None:
+    def step(
+        self, actions: dict[int, Action], environment: Environment,
+        *, arrival_order: Sequence[int] | None = None,
+    ) -> None:
         """从 S(t) 推进到 S(t+1)。当前环境可以影响决策，撮合规则保持固定。"""
         if actions.keys() != self.agents.keys():
             raise ValueError("每一时间步必须为每个已登记的主体提供一个动作，可选择持有")
         if any(not isinstance(action, Action) for action in actions.values()):
             raise TypeError("每名投资者的动作必须是 Action 实例")
+        sequence = list(self.agents if arrival_order is None else arrival_order)
+        if (any(not _integer(agent_id) for agent_id in sequence)
+                or len(sequence) != len(self.agents)
+                or set(sequence) != self.agents.keys()):
+            raise ValueError("arrival_order 必须恰好包含每个投资者一次")
         self.time += 1
         self.volume = 0
         self.trade_count = 0
         accepted: list[tuple[Order, int]] = []
         # 先用同一个期初截面逐笔验资。每名主体每步只能下一单，避免重复使用资金。
-        for agent_id, agent in self.agents.items():
-            result = self._submit(agent, actions[agent_id])
+        for agent_id in sequence:
+            result = self._submit(self.agents[agent_id], actions[agent_id])
             if result is not None:
                 accepted.append(result)
 
@@ -100,7 +109,7 @@ class Market:
         asks: list[Order] = []
         for incoming, _ in accepted:
             own_book, other_book = (bids, asks) if incoming.side == Side.BUY else (asks, bids)
-            # 对手簿首位是最优报价。同价时编号较小的订单先到达。
+            # 对手簿首位是最优报价。同价时先入簿者优先。
             while incoming.remaining and other_book:
                 resting = other_book[0]
                 bid, ask = (incoming, resting) if incoming.side == Side.BUY else (resting, incoming)

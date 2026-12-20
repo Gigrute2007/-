@@ -12,7 +12,8 @@
       "allow_short": false,
       "max_short_shares": 0,
       "price_limit_bps": null
-    }
+    },
+    "arrival_mode": "fixed"
   },
   "strategy_by_agent": {
     "1": "RandomStrategy",
@@ -27,7 +28,8 @@
     "10": "RuleStrategy"
   },
   "environment": {
-    "signal": 0
+    "signal": 0,
+    "shock_start": 0
   },
   "python": "3.12.16",
   "packages": {

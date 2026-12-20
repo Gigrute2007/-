@@ -1,4 +1,4 @@
-"""输出两张可离线查看的 PNG 图；使用 Agg 画布，命令行无需图形桌面。"""
+"""输出可离线查看的单次及配对实验 PNG 图。使用 Agg 画布，无需图形桌面。"""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ import math
 from pathlib import Path
 
 import pandas as pd
+from matplotlib import font_manager, rc_context
 from matplotlib.axes import Axes
 from matplotlib.backends.backend_agg import FigureCanvasAgg
 from matplotlib.figure import Figure
@@ -145,3 +146,60 @@ def plot_results(events: pd.DataFrame, states: pd.DataFrame, output_dir: Path) -
     _market_chart(events, states, market_path)
     _portfolio_chart(states, portfolio_path)
     return [market_path, portfolio_path]
+
+
+def plot_comparison(paired: pd.DataFrame, output_dir: Path, *, start: int, end: int,
+                    signal: int) -> Path:
+    """展示各个种子的冲击组减对照组。横线是四分位区间，不是置信区间。"""
+    installed = {font.name for font in font_manager.fontManager.ttflist}
+    fonts = ("Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC", "SimHei")
+    font = next((name for name in fonts if name in installed), None)
+    # 电脑上缺少中文字体时改用英文，避免生成无法辨认的方框。
+    title = "提高目标仓位后的订单与成交变化" if signal > 0 else "降低目标仓位后的订单与成交变化"
+    n = paired.seed.nunique()
+    subtitle = (f"目标仓位信号 {signal:+d} 个百分点    /    决策时点 {start} 至 {end-1}    /    "
+                f"{n} 个种子分别计算冲击组与对照组之差")
+    note = "浅色点为各个种子的差值，粗线为第 25 至 75 百分位区间，深色点和右侧数值为中位数。"
+    labels = ["固定入簿", "随机入簿"]
+    if not font:
+        title = "Orders and trades after a shift in target allocations"
+        subtitle = f"Signal {signal:+d} pp    /    Decisions {start} to {end-1}    /    Shock minus control for {n} seeds"
+        note = "Light dots show individual seeds. Bars show the middle 50%. Dark dots and labels show medians."
+        labels = ["Fixed", "Random"]
+    panels = [
+        ("buy_accepted_shares", "受理买单量（股）", "Accepted buy quantity (shares)"),
+        ("buy_expired_shares", "买单到期余量（股）", "Expired buy quantity (shares)"),
+        ("volume_shares", "市场成交量（股）", "Traded volume (shares)"),
+        ("price_change_cents", "股价变动（分）", "Price change (cents)"),
+    ]
+    with rc_context({"font.family": font or "DejaVu Sans", "axes.unicode_minus": False}):
+        figure = Figure(figsize=(12, 6.5), facecolor="white")
+        canvas = FigureCanvasAgg(figure)
+        axes = figure.subplots(2, 2)
+        figure.subplots_adjust(left=.11, right=.90, bottom=.16, top=.74, wspace=.52, hspace=.75)
+        figure.text(.045, .89, title, size=19, weight="bold", color="#15334f")
+        figure.text(.045, .82, subtitle, size=11, color="#415a72")
+        figure.text(.045, .042, note, size=10, color="#415a72")
+        for axis, (metric, zh, en) in zip(axes.flat, panels):
+            axis.set_title(zh if font else en, loc="left", fontsize=12, weight="bold", color="#15334f")
+            axis.axvline(0, color="#8699aa", linewidth=1, linestyle="--")
+            for y, mode, color in [(1, "fixed", "#23649b"), (0, "random", "#087c70")]:
+                values = paired.loc[paired.comparison == f"shock_effect_{mode}", metric]
+                # 仅在纵向错开小点，横向保留每个种子的实际差值。
+                offsets = [y + ((i % 5) - 2) * .073 for i in range(len(values))]
+                axis.scatter(values, offsets, color=color, s=24, alpha=.31, edgecolors="none")
+                q25, median, q75 = values.quantile([.25, .5, .75])
+                axis.plot([q25, q75], [y, y], color=color, lw=5, solid_capstyle="round")
+                axis.scatter(median, y, color=color, s=87, edgecolors="white", linewidths=1.3, zorder=4)
+                axis.text(1.04, y, f"{median:+.1f}", transform=axis.get_yaxis_transform(),
+                          va="center", color=color, fontsize=11, weight="bold")
+            axis.set_yticks([1, 0], labels)
+            axis.set_ylim(-.48, 1.48)
+            axis.xaxis.set_major_locator(MaxNLocator(nbins=5, integer=True))
+            axis.grid(axis="x", color="#e2ebf0", linewidth=.8)
+            axis.set_axisbelow(True)
+            axis.spines[:].set_visible(False)
+            axis.tick_params(length=0, pad=8, colors="#415a72")
+        path = Path(output_dir) / "comparison.png"
+        canvas.print_figure(path, dpi=150)
+        return path

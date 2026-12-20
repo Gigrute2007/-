@@ -1,5 +1,7 @@
 # 单股票市场的多智能体仿真实验
 
+想直接看结果，可打开[单次委托明细](example/orders.csv)和[四组对照图](example/comparison/comparison.png)。下文第 6 节给出命令行与网页端的运行方法，第 7 节用实际数据解释申报量、成交量和到期量的关系。
+
 ## 1. 设计思路与技术路线
 
 默认实验有 10 名投资者和一只股票。每个时间步，投资者分别根据同一个期初时点的信息给出指令。市场检查预算和持仓、撮合可成交的订单并结算，再保存期末状态。这样可以从一条价格曲线追溯到具体成交，再追溯到双方的订单和账户。
@@ -23,7 +25,7 @@
 令 $t=0$ 表示初始化完毕，$i=1,\ldots,N$ 表示投资者在数学表达式中的索引，具体主体由代码的 `agent_id` 标识。给定初值后，系统按下式演化。
 
 $$
-S(t+1)=F\big(S(t), A(t), E(t)\big).
+S(t+1)=F_{R,\pi_t}\big(S(t), A(t), E(t)\big).
 $$
 
 | 数学量 | 定义与取值 | 对应的 Python 实现 |
@@ -31,7 +33,8 @@ $$
 | $S(t)$ | 最近成交价 $P_t$、刚结束的一步的成交量 $V_t$ 与成交笔数 $K_t$、每人现金 $C_{i,t}$ 与持股 $H_{i,t}$。初始价取配置值，$V_0=K_0=0$ | `Market.snapshot()` 另附时间及两个总量。个人字段如 `a2_cash_cents`、`a2_shares` |
 | $A(t)$ | 全体投资者的联合操作。每人一个三元组 $(d_i,L_i,q_i)$，即方向、限价、数量。买为 $+1$，卖为 $-1$，持有为 $(0,0,0)$。买卖的限价与数量均须为正整数 | `Side`、`Action`；`Strategy.decide()` 从期初的 `DecisionView` 生成指令 |
 | $E(t)$ | 当期外部信号，单位为百分点，默认恒为 0。规则策略把它加到基础仓位，默认仓位范围为 0% 至 100%。启用做空时，负信号可使目标仓位降到零以下 | `Environment.signal`；`environment_at(t)` 可提供每期环境 |
-| $F$ | 给定联合操作后，以确定的顺序验资、撮合、结算、更新价格并清除未成交余量 | `Market.step(actions, environment)`。环境通过决策影响本期指令；给定指令后，现行撮合参数固定 |
+| $R,\pi_t$ | 本次实验的市场规则和本步处理主体的先后顺序。默认按编号升序，可切换为每步独立随机排列 | `Config.rules`、`Config.arrival_mode` 与 `SimulationResult.arrival_orders` |
+| $F$ | 给定规则、处理顺序和联合操作后，验资、撮合、结算、更新价格并清除未成交余量 | `Market.step(actions, environment, arrival_order=...)`。环境通过决策影响本期指令 |
 | $S(t+1)$ | 本步清算完毕的状态，作为下一步决策可用的期初值 | 再次调用 `Market.snapshot()`。该步所有事件的 `timestamp` 均为 $t+1$ |
 
 股票以股计，价格以分/股计，现金与成交额以分计。模型设定交易费、利息、分红和外部资金流均为零，发行量固定。初始时每名投资者默认有 100,000 分和 100 股，初始价为 1,000 分/股，因此默认市场共有 1,000,000 分和 1,000 股。
@@ -40,7 +43,7 @@ $$
 
 1. 所有人先各做一次决策，仅观察自己的账户、公共价格、时点和环境。随机策略等概率选择买、卖、持有；规则策略根据目标股票仓位调整持仓。卖出所得在下一步决策时可用。
 2. 市场在期初账户上检查整笔委托。买单须满足 $L_iq_i\le C_{i,t}$，卖单须满足 $H_{i,t}-q_i\ge -M$，其中 $M$ 默认为零，启用做空时为每人的最大空头股数。若设涨跌幅，还需检查限价。合法单进入待撮合队列，非法单记录拒绝原因。每人每步至多一单，持有指令只记入联合动作。
-3. 合法单按主体编号从小到大依次到达订单簿。买单优先匹配**已经入簿**的最低卖价，卖单优先匹配**已经入簿**的最高买价，同价先到先成交。只有买价不低于卖价时才成交，成交价 $p$ 取较早入簿的对手单限价。固定编号会使小编号主体更早入簿，并在同价排队中获得先到优势；研究策略差异时，需要同时考虑这种顺序效应。
+3. 所有人决策完毕后，市场按本步顺序受理委托。固定模式按编号升序，随机模式使用独立随机流排列主体。买单优先匹配**已经入簿**的最低卖价，卖单优先匹配**已经入簿**的最高买价，同价先到先成交。只有买价不低于卖价时才成交，成交价 $p$ 取较早入簿的对手单限价。即使报价完全相同，更换先后顺序也可能改变成交价。例如下面的买单若先到，双方会按 102 分成交。
 4. 成交量 $q$ 取双方剩余股数的较小值。新单有余量时继续与下一个最优对手匹配，无法成交的余量留在簿中，供本步后续订单匹配。步末将全部余量记为到期，下一步从空簿开始。
 5. 一笔成交使本步成交量增加 $q$，笔数增加 1。最近成交价更新为 $p$；若本步有多笔成交，步末价格取末笔价格，整步无成交则 $P_{t+1}=P_t$。
 
@@ -83,7 +86,7 @@ $$
 ## 3. 系统架构与模块关系
 
 ```text
-main.py
+main.py（单次命令行）、experiments.py（四组对照）、app.py（交互式单次实验）
   ├─ config.py       读取实验参数，确定初始条件
   ├─ simulation.py   建立 Agent、Stock、Market 和 EventLog，推进时间
   │    ├─ strategy.py    各主体根据期初观察生成 Action
@@ -91,8 +94,8 @@ main.py
   │    │    ├─ agent.py、asset.py    更新账户及最近成交价
   │    │    └─ event.py             保存逐笔事件和关联编号
   │    └─ SimulationResult   返回动作、环境、事件及每个时间步的状态快照
-  ├─ dataset.py         将轨迹对齐成三张表，导出 CSV 并提供 X、Y 提取函数
-  └─ visualization.py   从事件表、状态表生成市场图和账户图
+  ├─ dataset.py         对齐事件、订单、状态、转移四张表并提供 X、Y 提取函数
+  └─ visualization.py   命令行生成市场图、账户图或批量对照图
 ```
 
 `run_simulation` 接受 `Config`、实验编号及可选的 `strategy_factory`、`environment_at`。前者为各主体装配策略，后者按时间步产生环境。策略只返回动作，市场负责修改账户，数据模块读取已有结果；可分别替换决策逻辑、市场规则和样本整理方式。实验执行 $T$ 步会得到 $T+1$ 个状态截面和 $T$ 行联合状态转移。
@@ -112,13 +115,20 @@ stock_abm/
 ├── visualization.py
 ├── config.py
 ├── main.py
+├── experiments.py
+├── app.py
+├── run_app.cmd
+├── stop_app.cmd
 ├── requirements.txt
 ├── README.md
 ├── tests/
+│   ├── test_experiments.py
 │   ├── test_market.py
 │   └── test_simulation.py
 └── example/
     ├── events.csv
+    ├── orders.csv
+    ├── comparison/    # 四组对照的三张汇总表和一张图
     ├── market_states.csv
     ├── transitions.csv
     ├── experiment.json
@@ -126,7 +136,7 @@ stock_abm/
     └── investor_portfolios.png
 ```
 
-项目保留了题设的模块划分。`example/` 随附一组运行结果，`experiment.json` 保存这次实验的配置，便于复核图表和数据。
+项目保留了原有模块划分。`example/` 随附基准实验和批量实验汇总，逐次实验的完整日志可按第 6 节的命令生成。
 
 ## 5. 从源码追踪一次决策
 
@@ -167,7 +177,34 @@ python3.12 -m venv .venv
 
 合法价格以整数分计算，边界向区间内取整。参考价为 101 分时，500 基点的合法价格为 96 至 106 分，0 基点仅允许 101 分。规则策略会裁剪自己的报价，市场对越界委托记录 `price_out_of_limit`。做空按净持仓记账。例如使用 `environment_at` 将信号设为 −70 个百分点，基础仓位为 60% 的规则投资者会以 −10% 为目标，再按股数上限约束；净值非正时以零持仓为目标。
 
-当前规则保存在 `experiment.json` 的 `config.rules` 内。程序调用 `build_tables(..., rules=result.rules)` 可把本次规则写入每一行转移数据的 `rule_allow_short`、`rule_max_short_shares`、`rule_price_limit_bps`。最后一列为空表示不限幅，0 表示锁价。这三列是实验元数据。
+当前规则保存在 `experiment.json` 的 `config.rules` 内。调用 `dataset.tables_from_result(result)` 会把本次规则和实际入簿顺序写入转移表。`rule_allow_short`、`rule_max_short_shares`、`rule_price_limit_bps` 是规则元数据。涨跌幅一列为空表示不限幅，0 表示锁价。
+
+### 运行外部冲击与四组对照实验
+
+以下两条命令分别运行单次随机入簿实验和完整的四组对照。批量输出目录须为空或尚未创建。复跑时请更换目录名，以便保留两次结果。
+
+```powershell
+.\.venv\Scripts\python.exe main.py --arrival-mode random --signal 5 --shock-start 50 --experiment-id random-shock-42 --output results/single
+.\.venv\Scripts\python.exe experiments.py --seed-start 42 --seeds 20 --steps 100 --shock-start 50 --signal 5 --window 20 --output results/comparison_01
+```
+
+- 每个种子各跑四遍，分别组合固定或随机入簿、无冲击或有冲击。入簿顺序从第一步开始按所选模式生成，随机排序使用独立的随机流。同一种子同一模式的两次实验在冲击前具有相同轨迹，冲击后继续采用相同的排列序列。
+- 信号从决策时点 50 起持续到实验结束，规则投资者的目标仓位从 40% 或 60% 提高到 45% 或 65%。价格仍由实际成交产生。`--window 20` 只选取决策时点 50 至 69 统计，事件时间戳为 51 至 70，价格变化用第 70 步末价减第 50 步末价。
+- 每次实验的四张 CSV 和 `experiment.json` 在 `runs/<实验编号>/` 内。顶层的 [experiment_summary.csv](example/comparison/experiment_summary.csv) 每行对应一次实验。其中 `final_price_cents`、`full_volume_shares` 及守恒偏差覆盖全程，其余交易指标取观察窗口。
+- [paired_effects.csv](example/comparison/paired_effects.csv) 对每个种子分别计算五组差值。`shock_effect_fixed` 和 `shock_effect_random` 分别在两种入簿模式下用冲击组减对照组。`arrival_effect_control` 和 `arrival_effect_shock` 分别在两种信号下用随机组减固定组。`interaction` 为随机入簿的冲击效应减去固定入簿的冲击效应。
+- [effect_summary.csv](example/comparison/effect_summary.csv) 对每种差值给出有效种子数、均值、中位数及第 25、75 百分位数。买方成交率等于买单已成交股数除以受理买单股数，卖方同理。分母为零时留空，对应差值不参与汇总。成交率之差乘 100 即为百分点变化。
+- `rule_buy_requested_shares` 与 `rule_sell_requested_shares` 统计偶数编号规则投资者的申报股数，包含被拒数量。全市场的 `buy_accepted_shares`、`sell_accepted_shares` 只统计通过校验的申报。每步重新申报都会计入，累计申报量不能解释为新增持仓。
+
+### 使用网页端
+
+网页端沿用单次实验的撮合和导出逻辑。安装基础依赖后，可按以下命令启动。只运行命令行实验时无需安装 Streamlit。
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install streamlit==1.68.0
+.\.venv\Scripts\python.exe -m streamlit run app.py
+```
+
+在左侧设置入簿顺序、信号、冲击时点和交易规则，点击“运行仿真”。在“数据账本”中可按成交结果筛选委托并下载完整明细。批量实验使用上面的 `experiments.py` 命令。
 
 ## 7. 测试与基准实验结果
 
@@ -181,6 +218,7 @@ python3.12 -m venv .venv
 |---|---|
 | [test_market.py](tests/test_market.py) | 双边静置单定价、买卖两侧的价格与时间优先、部分成交、一单跨多个价位、非法指令与超额申报、到期余量、无成交沿价。测试还按事件重建现金、持股及订单余量 |
 | [test_simulation.py](tests/test_simulation.py) | 相同种子复现、改变种子后的决策差异、每步守恒、成交与末价核对、策略接收的期初观察、环境时点、零步与全持有、CSV 回读及 X/Y 对齐 |
+| [test_experiments.py](tests/test_experiments.py) | 委托跨价成交与到期、拒单、损坏日志、跨实验回读、零分母、冲击窗口、配对差值、复现及防止覆盖已有数据 |
 
 随附示例使用默认规则、10 名投资者和种子 42，共运行 100 步。
 
@@ -188,6 +226,7 @@ python3.12 -m venv .venv
 |---|---:|
 | 状态快照 / 联合状态转移 | 101 行 / 100 行 |
 | 提交买单 / 提交卖单 / 拒单 | 260 / 252 / 0 条 |
+| 全部成交 / 部分成交 / 全部到期 | 201 / 65 / 246 张委托 |
 | 成交 / 现金转移 / 股票转移 | 各 175 条 |
 | 订单余量到期 / 价格更新 | 311 / 121 条 |
 | 全部事件记录 | 1,469 条 |
@@ -197,6 +236,21 @@ python3.12 -m venv .venv
 | 股票总量 / 各步最大绝对偏差 | 1,000 股 / 0 股 |
 
 示例中的 0 次拒单是这组资金和种子下的观察值。测试另行构造了现金不足、持仓不足、价格或数量非法等场景，可单独观察拒单行为。
+
+### 示例研究问题：目标仓位提高后，新增买单有多少能成交？
+
+以下使用第 6 节的 20 个种子（42 至 61），对每个种子先计算冲击组减去无冲击组的差值，再取**均值**。每个实验有 10 名投资者，沿用默认交易规则。80 次仿真中的现金和股票总量最大偏差均为零。
+
+| 入簿方式 | 受理买单量变化（股） | 买单到期余量变化（股） | 成交量变化（股） | 买方成交率变化（百分点） |
+|---|---:|---:|---:|---:|
+| 按编号固定 | +222.75 | +195.25 | +27.50 | −12.99 |
+| 每步随机 | +211.00 | +188.40 | +22.60 | −14.17 |
+
+以随机入簿为例，受理的买单平均多出 211 股，其中成交量增加 22.6 股，到期余量增加 188.4 股。买方成交率下降，说明买单增加的速度超过了实际成交量的增长。两种入簿方式下都观察到了这一现象。它只描述这组模拟条件，尚未用真实交易验证。
+
+![各个种子的冲击组与对照组之差](example/comparison/comparison.png)
+
+图中用中位数展示典型差值，横线为四分位区间。表中用均值方便核对数量加总关系。各列单独求中位数后，通常无法直接相加。
 
 ## 8. 核心模块与数据读法
 
@@ -208,19 +262,23 @@ python3.12 -m venv .venv
 | `order.py` | 不可变的 `Action` 可供事后回看原始指令；受理后的 `Order` 另有订单号及可变的 `remaining`，支持拆分成交 |
 | `event.py` | `FinancialEvent` 统一事件字段。`EventLog.record` 分配事件号并拷贝前后状态，后续成交不会覆盖已有日志 |
 | `market.py` | `step` 先检查价格与账户额度再撮合。`_settle` 在双方账本上对称结算，并记录成交及其子事件。`_check_invariants` 在每步结算后检查现金、持仓下限和两个守恒量 |
-| `simulation.py` | 用 `SeedSequence.spawn` 为每个主体分配独立随机流。每步收集全体指令，一次调用 `Market.step`，再保存期末快照 |
-| `dataset.py` | `build_tables` 对齐三个粒度的数据，`export_tables` 写入 CSV，`supervised_xy` 提取数值输入与目标 |
+| `simulation.py` | 用 `SeedSequence.spawn` 给每名主体和排序过程单独分配随机流。每步收集指令，按实际排列调用 `Market.step`，再保存期末快照 |
+| `dataset.py` | `tables_from_result` 对齐事件、快照和转移，`build_order_table` 由事件还原订单，`export_tables` 写入四张 CSV，`supervised_xy` 提取输入与目标 |
+| `experiments.py`、`app.py` | 前者用相同种子运行四种条件并计算差值，后者提供单次实验的参数、图表与账本筛选 |
 | `visualization.py`、`main.py` | 绘图直接读取事件和状态表；命令行入口把初始化、运行、导出和绘图串起来，并打印最终对账结果 |
 
-### 三张表怎么连起来
+### 四张表怎么连起来
 
 | 文件 | 每行的含义 | 连接和计量方法 |
 |---|---|---|
 | [events.csv](example/events.csv) | 一条事件 | `(experiment_id,event_id)` 唯一。`event_type` 表示类型，`timestamp` 为本步结束时点，`asset_id` 为股票编号，`action` 为关联操作。`agent_id` 对提交、拒绝和到期指订单所有者，对成交指新到单主体，对划转指转出方，对全市场价格更新为空。`parameters`、`pre_state`、`post_state` 是 JSON，对应参数和发生前后的局部状态。`related_event_id` 指向同一实验的父事件 |
 | [market_states.csv](example/market_states.csv) | 含期初的一个全市场截面 | 按 `(experiment_id,time)` 取一行。`price_cents` 是该时点最近成交价，`volume` 和 `trade_count` 仅计刚完成的一步。`a2_cash_cents`、`a2_shares` 分别是 2 号账户的现金与持股 |
+| [orders.csv](example/orders.csv) | 一次申报，含拒单，持有不产生订单 | 用 `(experiment_id,order_id)` 定位。`order_event_id` 指向提交或拒绝事件，`first_trade_event_id`、`last_trade_event_id` 分别指向首末笔成交，`expiry_event_id` 指向到期事件。全部成交用 `filled`，部分成交后余量到期用 `partial`，全量到期用 `expired`，拒绝用 `rejected` |
 | [transitions.csv](example/transitions.csv) | 市场从 `time` 到 `end_time` 的一次转移 | `state_*` 表示期初量，`action_a2_*` 表示 2 号的指令，`env_signal` 表示本步的外部信号，`next_*` 表示期末量。用实验号加 `first_event_id` 至 `last_event_id` 的闭区间可调出本步全部事件。全体持有时 `event_count=0`，两个编号均留空 |
 
-例如，在项目目录进入 Python 解释器，运行以下代码即可读出学习样本并重算累计成交量。这里用交付时的 `example/`，换成 `results/` 即读取自己刚跑的实验。
+`arrival_rank_a2` 是 2 号在当步全体主体中的处理顺位，从 1 开始，含持有者。`orders.attempt_rank` 仅在实际申报中编号，包含拒单。成交事件中的 `buy_order_id` 和 `sell_order_id` 可以找回双方委托。对每个受理订单，申报股数等于成交股数加到期股数。汇总全市场成交量时只取买方、只取卖方或直接取成交事件，避免双重计数。
+
+在项目目录进入 Python 解释器，运行以下代码即可读出学习样本并重算累计成交量。这里用交付时的 `example/`，换成 `results/` 即读取自己刚跑的实验。
 
 ```python
 import json
@@ -236,6 +294,8 @@ print(Y.loc[0, "next_price_cents"])             # 第 1 步末价，1008 分
 events = pd.read_csv("example/events.csv", dtype={"related_event_id": "Int64"})
 trades = events.loc[events["event_type"] == "trade", "parameters"].map(json.loads)
 print(sum(trade["quantity"] for trade in trades))  # 351 股
+orders = pd.read_csv("example/orders.csv")
+print(orders.groupby("side")["filled_quantity"].sum())  # 买、卖各 351 股
 ```
 
 ## 9. 当前边界与后续研究接口
@@ -244,4 +304,5 @@ print(sum(trade["quantity"] for trade in trades))  # 351 股
 - **更换主体与策略。** `Config(num_agents=...)` 可调整人数。新策略实现 `decide(view, rng)`，通过 `strategy_factory(agent_id)` 选配。后续可把 `DecisionView` 映射为智能体观测，把 `Action` 作为动作，通过 `Market.step` 联合推进；训练用的奖励、终止规则和学习算法仍需实现。不同人数对应不同宽表列数，跨人数研究需定义统一的样本表示。
 - **外部冲击与真实数据。** `environment_at(t)` 只需返回一个 `Environment`。例如 `run_simulation(Config(), "shock", environment_at=lambda t: Environment(signal=5 if t >= 50 else 0))` 会从决策时点 50 起将规则投资者的目标仓位提高 5 个百分点。接入真实信息时应按当时可见时间对齐，再把新字段加入环境和导出表。涉及手续费、停牌等制度变化时，还需在 `Market.step` 中实现相应规则和记账。
 - **产品与事件扩展。** `Config.asset_id` 可指定当前实验标的，`Market` 接收独立的 `Stock` 实例，事件带产品编号。一个市场内同时交易多只股票仍需按 `asset_id` 管理持仓、路由订单和分设订单簿，并检查共享现金的预留。新事件可以复用 `EventLog.record`；在规则发生处提供前后状态与父事件号，再补充类型说明、作图标签和相应测试。
-- **解释范围。** 当前为封闭的单股票市场，每人每步至多一条指令，订单仅当步有效，主体编号决定入簿顺序。策略分组和排队顺序都与编号有关，个体财富差异不能单独归因于策略。此阶段没有接入真实行情，也没有训练预测模型；实测结果用于验证规则、账本和数据表示，并作为后续受控实验的基准。
+- **入簿顺序与可见信息。** `supervised_xy` 继续只提取 `state_*`、`action_*`、`env_*` 作为输入。实际随机入簿顺位在决策完成后生成，事前预测不能使用它。若研究已知顺序下的撮合重放，应另传顺位和交易规则。跨规则训练还需将已知规则数值化，区分无限幅与零涨跌幅。
+- **解释范围。** 当前为封闭的单股票市场，每人每步至多一条指令，订单仅当步有效。默认策略与编号绑定，固定入簿可能让不同策略的排队位置存在系统差异。随机入簿可以检验结果对顺序的敏感度。此阶段没有接入真实行情，也没有训练预测模型。

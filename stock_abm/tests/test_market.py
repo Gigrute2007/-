@@ -1,4 +1,4 @@
-"""手算小市场的撮合、结算与事件关联。按主体编号从小到大处理订单。"""
+"""手算小市场的撮合、结算与事件关联。默认按主体编号从小到大处理订单。"""
 
 import unittest
 
@@ -25,6 +25,26 @@ class MarketTests(unittest.TestCase):
 
     def events(self, event_type: str) -> list[dict[str, object]]:
         return [row for row in self.log.rows if row["event_type"] == event_type]
+
+    def test_arrival_sequence_sets_resting_price(self) -> None:
+        actions = {1: Action(Side.SELL, 99, 3), 2: Action(Side.BUY, 102, 3)}
+        for sequence, expected in [(None, 99), ((2, 1), 102)]:
+            market = self.make_market([(0, 3), (310, 0)])
+            market.step(actions, Environment(), arrival_order=sequence)
+            state = market.snapshot()
+            self.assertEqual((state["price_cents"], state["volume"]), (expected, 3))
+            self.assertEqual((state["total_cash_cents"], state["total_shares"]), (310, 3))
+            self.assertEqual(state["a1_cash_cents"], expected * 3)
+
+    def test_invalid_arrival_sequence_leaves_market_untouched(self) -> None:
+        market = self.make_market([(0, 3), (310, 0)])
+        before = market.snapshot()
+        actions = {1: Action(Side.SELL, 99, 3), 2: Action(Side.BUY, 102, 3)}
+        for sequence in [(1, 1), (2,), (2, 3), (True, 2), (1, 2, 1)]:
+            with self.assertRaises(ValueError):
+                market.step(actions, Environment(), arrival_order=sequence)
+            self.assertEqual(before, market.snapshot())
+            self.assertEqual(self.log.rows, [])
 
     def test_short_sale_to_limit_then_cover(self) -> None:
         rules = MarketRules(allow_short=True, max_short_shares=3)

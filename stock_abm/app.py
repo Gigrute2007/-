@@ -1,9 +1,9 @@
 """轻量级交互式金融仿真可视化平台（基于 stock_abm）。
 
 放置于 stock_abm/ 根目录（与 main.py 同级），直接复用：
-- config.Config, config.Environment
+- config.Config, config.MarketRules
 - simulation.run_simulation
-- dataset.build_tables, dataset.account_ids
+- dataset.tables_from_result, dataset.build_order_table
 """
 
 from __future__ import annotations
@@ -19,9 +19,9 @@ try:
 except ImportError:  # pragma: no cover - streamlit 默认自带 altair
     alt = None
 
-from config import Config, Environment
-from dataset import account_ids, build_tables
-from simulation import run_simulation
+from config import ArrivalMode, Config, MarketRules
+from dataset import account_ids, build_order_table, tables_from_result
+from simulation import run_simulation, shock_environment
 
 
 EVENT_JSON_COLUMNS = ("parameters", "pre_state", "post_state")
@@ -136,8 +136,11 @@ def execute_simulation(
     initial_price_cents: int = 1_000,
     asset_id: str = "STK1",
     experiment_id: str = "interactive",
+    arrival_mode: ArrivalMode = "fixed",
+    rules: MarketRules = MarketRules(),
+    shock_start: int = 0,
 ) -> dict[str, Any]:
-    """调用 stock_abm 核心接口运行仿真并生成三张标准数据表。"""
+    """调用 stock_abm 核心接口运行仿真并生成数据表。"""
     config = Config(
         seed=int(seed),
         steps=int(steps),
@@ -146,24 +149,22 @@ def execute_simulation(
         initial_shares=int(initial_shares),
         initial_price_cents=int(initial_price_cents),
         asset_id=str(asset_id),
+        arrival_mode=arrival_mode,
+        rules=rules,
     )
     signal_int = int(signal_val)
     result = run_simulation(
         config,
         experiment_id=experiment_id,
-        environment_at=lambda t: Environment(signal=signal_int),
+        environment_at=shock_environment(shock_start, signal_int),
     )
-    events, states, transitions = build_tables(
-        result.states,
-        result.actions,
-        result.events,
-        result.environments,
-        result.experiment_id,
-    )
+    events, states, transitions = tables_from_result(result)
+    orders = build_order_table(events)
     return {
         "events": events,
         "states": states,
         "transitions": transitions,
+        "orders": orders,
         "events_display": prepare_dataframe_for_display(
             events, json_columns=EVENT_JSON_COLUMNS
         ),
@@ -174,6 +175,10 @@ def execute_simulation(
             "num_agents": int(num_agents),
             "seed": int(seed),
             "signal": signal_int,
+            "shock_start": shock_start,
+            "arrival_mode": arrival_mode,
+            "short_limit": -rules.min_shares,
+            "price_limit_bps": rules.price_limit_bps,
             "initial_cash_cents": int(initial_cash_cents),
             "initial_shares": int(initial_shares),
             "initial_price_cents": int(initial_price_cents),
@@ -401,6 +406,7 @@ def _render_data_ledger(
     states_display: pd.DataFrame,
     transitions_display: pd.DataFrame,
     experiment_id: str,
+    orders: pd.DataFrame,
 ) -> None:
     """渲染“数据账本”标签页。"""
     st.subheader("1. 事件账本 (events)")
@@ -451,6 +457,18 @@ def _render_data_ledger(
     )
     st.dataframe(transitions_display, width="stretch", height=320)
 
+    st.subheader("4. 委托明细 (orders)")
+    statuses = sorted(orders["status"].unique().tolist())
+    selected = st.multiselect("按委托结果筛选", options=statuses, default=statuses,
+                              key="ledger_order_status_filter")
+    filtered_orders = orders.loc[orders["status"].isin(selected)]
+    st.caption(f"当前显示 {len(filtered_orders):,} / {len(orders):,} 张委托")
+    st.download_button(
+        label="下载全部委托 CSV", data=dataframe_to_csv_bytes(orders),
+        file_name=f"{experiment_id}_orders.csv", mime="text/csv", key="download_orders_csv",
+    )
+    st.dataframe(filtered_orders, width="stretch", height=320)
+
 
 def main() -> None:
     st.set_page_config(
@@ -489,6 +507,18 @@ def main() -> None:
             value=0,
             step=1,
         )
+        shock_start = st.number_input("冲击开始时点", min_value=0, max_value=steps - 1,
+                                     value=0, step=1)
+        arrival_mode = st.selectbox("委托入簿顺序", ("fixed", "random"),
+                                   format_func=lambda mode: "按主体编号" if mode == "fixed" else "每步随机排列")
+
+        with st.expander("市场交易规则", expanded=False):
+            allow_short = st.checkbox("允许做空", value=False)
+            max_short = st.number_input("每人最大空头股数", min_value=1, value=5, step=1,
+                                        disabled=not allow_short)
+            limit_enabled = st.checkbox("启用每步涨跌幅限制", value=False)
+            price_limit_bps = st.number_input("涨跌幅（基点）", min_value=0, value=100, step=1,
+                                              disabled=not limit_enabled)
 
         with st.expander("高级初始参数（可选）", expanded=False):
             initial_cash_cents = st.number_input(
@@ -521,7 +551,7 @@ def main() -> None:
             width="stretch",
         )
 
-    if run_clicked or "sim_data" not in st.session_state:
+    if run_clicked or "short_limit" not in st.session_state.get("sim_data", {}).get("params", {}):
         with st.spinner("正在运行金融仿真并构建数据表..."):
             st.session_state["sim_data"] = execute_simulation(
                 steps=int(steps),
@@ -533,15 +563,22 @@ def main() -> None:
                 initial_price_cents=int(initial_price_cents),
                 asset_id=asset_id.strip() or "STK1",
                 experiment_id=experiment_id.strip() or "baseline",
+                arrival_mode=arrival_mode,
+                rules=MarketRules(allow_short, int(max_short) if allow_short else 0,
+                                  int(price_limit_bps) if limit_enabled else None),
+                shock_start=int(shock_start),
             )
 
     sim_data = st.session_state["sim_data"]
     params = sim_data["params"]
+    band = params["price_limit_bps"]
+    band_label = "不限幅" if band is None else f"±{band} 基点"
     st.caption(
         f"当前结果：experiment_id=`{params['experiment_id']}` | "
         f"asset=`{params['asset_id']}` | steps={params['steps']} | "
         f"num_agents={params['num_agents']} | seed={params['seed']} | "
-        f"signal={params['signal']} 百分点"
+        f"signal={params['signal']} 百分点，自时点 {params['shock_start']} 起；"
+        f"入簿顺序 {params['arrival_mode']} | 空头上限 {params['short_limit']} 股 | {band_label}"
     )
 
     tab_overview, tab_accounts, tab_ledger = st.tabs(
@@ -557,6 +594,7 @@ def main() -> None:
             sim_data["states_display"],
             sim_data["transitions_display"],
             params["experiment_id"],
+            sim_data["orders"],
         )
 
 

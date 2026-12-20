@@ -3,21 +3,35 @@
 from __future__ import annotations
 
 import json
+import platform
 import re
 from collections import defaultdict
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
+from dataclasses import asdict
+from importlib.metadata import PackageNotFoundError, version
+from numbers import Integral
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import pandas as pd
 
-from config import Environment, MarketRules
+from config import ArrivalMode, Config, Environment, MarketRules
 from event import EVENT_COLUMNS
 from order import Action
 
+if TYPE_CHECKING:
+    from simulation import SimulationResult
+
 
 JSON_COLUMNS = ("parameters", "pre_state", "post_state")
+ORDER_COLUMNS = (
+    "experiment_id", "timestamp", "asset_id", "order_id", "agent_id", "side",
+    "attempt_rank", "limit_cents", "submitted_quantity", "accepted", "status",
+    "filled_quantity", "expired_quantity", "filled_amount_cents", "fill_count",
+    "reject_reason", "order_event_id", "first_trade_event_id", "last_trade_event_id",
+    "expiry_event_id",
+)
 
 
 def _json_scalar(value: object) -> object:
@@ -37,6 +51,15 @@ def account_ids(columns: Iterable[str]) -> list[int]:
     return sorted(ids)
 
 
+def tables_from_result(result: SimulationResult) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    """从仿真结果统一传递规则和实际入簿顺序，避免各入口漏记实验条件。"""
+    return build_tables(
+        result.states, result.actions, result.events, result.environments, result.experiment_id,
+        rules=result.rules, arrival_mode=result.arrival_mode,
+        arrival_orders=result.arrival_orders or None,
+    )
+
+
 def build_tables(
     states: list[dict[str, int]],
     actions: list[dict[int, Action]],
@@ -44,6 +67,9 @@ def build_tables(
     environments: list[Environment],
     experiment_id: str,
     rules: MarketRules = MarketRules(),
+    *,
+    arrival_mode: ArrivalMode = "fixed",
+    arrival_orders: Sequence[Sequence[int]] | None = None,
 ) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
     """每步保留联合动作和规则元数据；自定义规则实验请传入 result.rules。"""
     if len(states) != len(actions) + 1 or len(environments) != len(actions):
@@ -63,6 +89,14 @@ def build_tables(
     # 统一列顺序，即使零步实验也有完整的表头。a3_cash_cents 对应主体 3。
     state_fields = [field for field in states[0] if field != "time"]
     agent_ids = account_ids(state_fields)
+    if arrival_mode not in ("fixed", "random"):
+        raise ValueError("arrival_mode 必须为 fixed 或 random")
+    if arrival_orders is None:
+        if arrival_mode == "random" and actions:
+            raise ValueError("随机入簿实验必须提供实际 arrival_orders")
+        arrival_orders = [agent_ids] * len(actions)
+    if len(arrival_orders) != len(actions):
+        raise ValueError("每步必须提供一份入簿顺序")
     action_fields = ("side", "limit_cents", "quantity")
     transition_columns = [
         "experiment_id", "time", "end_time", "first_event_id", "last_event_id", "event_count",
@@ -70,11 +104,17 @@ def build_tables(
         *(f"action_a{agent_id}_{field}" for agent_id in agent_ids for field in action_fields),
         "env_signal", *(f"next_{field}" for field in state_fields),
         "rule_allow_short", "rule_max_short_shares", "rule_price_limit_bps",
+        "arrival_mode", *(f"arrival_rank_a{agent_id}" for agent_id in agent_ids),
     ]
     rows: list[dict[str, Any]] = []
     for index, (step_actions, environment) in enumerate(zip(actions, environments)):
         current, following = states[index], states[index + 1]
         event_ids = ids_by_time[following["time"]]
+        sequence = list(arrival_orders[index])
+        if (any(not isinstance(i, Integral) or isinstance(i, bool) for i in sequence)
+                or len(sequence) != len(agent_ids) or set(sequence) != set(agent_ids)
+                or (arrival_mode == "fixed" and sequence != agent_ids)):
+            raise ValueError("实际入簿顺序与主体或模式不一致")
         row = {
             "experiment_id": experiment_id,
             "time": current["time"],
@@ -87,7 +127,10 @@ def build_tables(
             # 空值表示不限价；零是只准按期初价申报的有效规则。实际限值保留整数。
             "rule_price_limit_bps": np.nan if rules.price_limit_bps is None else rules.price_limit_bps,
             "env_signal": environment.signal,
+            "arrival_mode": arrival_mode,
         }
+        for rank, agent_id in enumerate(sequence, start=1):
+            row[f"arrival_rank_a{agent_id}"] = rank
         for field in state_fields:
             row[f"state_{field}"] = current[field]
             row[f"next_{field}"] = following[field]
@@ -102,11 +145,100 @@ def build_tables(
     transitions = pd.DataFrame.from_records(rows, columns=transition_columns)
     if transitions.empty:
         # Pandas 对空列默认推断为 object；零步实验也应得到可用于数值计算的 X、Y。
-        types = {c: "int64" for c in transition_columns if c != "experiment_id"}
+        types = {c: "int64" for c in transition_columns if c not in ("experiment_id", "arrival_mode")}
         transitions = transitions.astype(types)
     for column in ("first_event_id", "last_event_id"):
         transitions[column] = pd.array([row[column] for row in rows], dtype="Int64")
     return event_table, state_table, transitions
+
+
+def build_order_table(events: pd.DataFrame) -> pd.DataFrame:
+    """从完整的逐笔事件重建一单一行的委托账本。支持内存事件及 CSV 回读。"""
+    orders: dict[tuple[str, int], dict[str, Any]] = {}
+    ranks: dict[tuple[str, int], int] = defaultdict(int)
+    submission_types = {"buy_order_submitted", "sell_order_submitted", "order_rejected"}
+
+    for event in events.sort_values(["experiment_id", "event_id"]).itertuples(index=False):
+        kind = event.event_type
+        if kind not in submission_types and kind not in ("trade", "order_expired"):
+            continue
+        params = json.loads(event.parameters) if isinstance(event.parameters, str) else event.parameters
+        experiment_id = event.experiment_id
+        if kind in submission_types:
+            key = (experiment_id, params["order_id"])
+            if key in orders:
+                raise ValueError(f"重复的订单编号 {key}")
+            rank_key = (experiment_id, int(event.timestamp))
+            ranks[rank_key] += 1
+            accepted = kind != "order_rejected"
+            orders[key] = {
+                "experiment_id": experiment_id, "timestamp": int(event.timestamp),
+                "asset_id": event.asset_id, "order_id": params["order_id"],
+                "agent_id": int(event.agent_id), "side": event.action,
+                "attempt_rank": ranks[rank_key], "limit_cents": params["limit_cents"],
+                "submitted_quantity": params["quantity"], "accepted": int(accepted),
+                "status": "open" if accepted else "rejected",
+                "filled_quantity": 0, "expired_quantity": 0, "filled_amount_cents": 0,
+                "fill_count": 0, "reject_reason": params.get("reason"),
+                "order_event_id": int(event.event_id), "first_trade_event_id": None,
+                "last_trade_event_id": None, "expiry_event_id": None,
+            }
+            continue
+
+        if kind == "trade":
+            quantity = params["quantity"]
+            price = params["price_cents"]
+            if (type(quantity) is not int or quantity <= 0
+                    or type(price) is not int or price <= 0
+                    or type(params["amount_cents"]) is not int
+                    or params["amount_cents"] != quantity * price):
+                raise ValueError(f"成交金额或数量异常 {event.event_id}")
+            # 一笔成交同时核销买卖两张订单，各计一次。市场成交量只统计一侧。
+            for side, participant in (("buy", "buyer_id"), ("sell", "seller_id")):
+                key = (experiment_id, params[f"{side}_order_id"])
+                order = orders.get(key)
+                if (order is None or order["status"] != "open" or order["side"] != side
+                        or order["timestamp"] != event.timestamp or order["asset_id"] != event.asset_id
+                        or order["agent_id"] != params[participant]):
+                    raise ValueError(f"成交无法与订单对应 {key}")
+                if ((side == "buy" and price > order["limit_cents"])
+                        or (side == "sell" and price < order["limit_cents"])):
+                    raise ValueError(f"成交价违反委托限价 {key}")
+                order["filled_quantity"] += quantity
+                if order["filled_quantity"] > order["submitted_quantity"]:
+                    raise ValueError(f"成交股数超过申报量 {key}")
+                order["filled_amount_cents"] += quantity * price
+                order["fill_count"] += 1
+                if order["first_trade_event_id"] is None:
+                    order["first_trade_event_id"] = int(event.event_id)
+                order["last_trade_event_id"] = int(event.event_id)
+                if order["filled_quantity"] == order["submitted_quantity"]:
+                    order["status"] = "filled"
+            continue
+
+        key = (experiment_id, params["order_id"])
+        order = orders.get(key)
+        if (order is None or order["status"] != "open" or order["timestamp"] != event.timestamp
+                or order["asset_id"] != event.asset_id or order["agent_id"] != event.agent_id
+                or pd.isna(event.related_event_id) or order["order_event_id"] != event.related_event_id):
+            raise ValueError(f"到期事件无法与订单对应 {key}")
+        if (params["limit_cents"] != order["limit_cents"] or event.action != order["side"]
+                or params["quantity"] != order["submitted_quantity"] - order["filled_quantity"]):
+            raise ValueError(f"订单到期余量不一致 {key}")
+        order["expired_quantity"] = params["quantity"]
+        order["expiry_event_id"] = int(event.event_id)
+        order["status"] = "partial" if order["filled_quantity"] else "expired"
+
+    if any(order["status"] == "open" for order in orders.values()):
+        raise ValueError("存在未结清订单，请提供完整时间步的事件记录")
+    rows = list(orders.values())
+    table = pd.DataFrame.from_records(rows, columns=ORDER_COLUMNS)
+    for column in ("order_event_id", "first_trade_event_id", "last_trade_event_id", "expiry_event_id"):
+        table[column] = pd.array([row[column] for row in rows], dtype="Int64")
+    # 拒单的原始报价、数量可能为无效值，避免缺失值导致有效整数变成浮点数。
+    for column in ("limit_cents", "submitted_quantity"):
+        table[column] = pd.Series([row[column] for row in rows], dtype=object)
+    return table
 
 
 def export_tables(
@@ -114,11 +246,14 @@ def export_tables(
     states: pd.DataFrame,
     transitions: pd.DataFrame,
     output_dir: Path,
+    *,
+    orders: pd.DataFrame | None = None,
 ) -> None:
     """用 UTF-8 BOM 兼容常见表格软件，字典列用 json.loads 即可还原。"""
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
     event_csv = events.copy()
+    orders = build_order_table(events) if orders is None else orders
     for column in JSON_COLUMNS:
         event_csv[column] = event_csv[column].map(
             lambda value: json.dumps(
@@ -126,9 +261,33 @@ def export_tables(
             )
         )
     for name, table in (
-        ("events", event_csv), ("market_states", states), ("transitions", transitions)
+        ("events", event_csv), ("market_states", states), ("transitions", transitions), ("orders", orders)
     ):
         table.to_csv(output_dir / f"{name}.csv", index=False, encoding="utf-8-sig")
+
+
+def export_experiment_metadata(
+    output_dir: Path, config: Config, experiment_id: str,
+    strategy_by_agent: dict[str, str], environment: dict[str, object],
+) -> None:
+    """命令行与批量实验共同使用的复现信息。"""
+    packages = {name: version(name) for name in ("numpy", "pandas")}
+    # 无图批量实验和网页端可以在未安装 Matplotlib 的环境运行。
+    try:
+        packages["matplotlib"] = version("matplotlib")
+    except PackageNotFoundError:
+        pass
+    metadata = {
+        "experiment_id": experiment_id,
+        "config": asdict(config),
+        "strategy_by_agent": strategy_by_agent,
+        "environment": environment,
+        "python": platform.python_version(),
+        "packages": packages,
+    }
+    (Path(output_dir) / "experiment.json").write_text(
+        json.dumps(metadata, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    )
 
 
 def supervised_xy(transitions: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
