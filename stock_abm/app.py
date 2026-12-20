@@ -19,10 +19,12 @@ try:
 except ImportError:  # pragma: no cover - streamlit 默认自带 altair
     alt = None
 
-from config import ArrivalMode, Config, MarketRules
-from dataset import account_ids, build_order_table, tables_from_result
+from config import ArrivalMode, BookRules, Config, MarketRules
+from dataset import account_ids, book_table, build_order_table, tables_from_result
+from replay import audit
+from representation import behavior_samples
 from simulation import default_strategy, run_simulation, shock_environment
-from strategy import heterogeneous_strategy
+from strategy import ManagedStrategy, heterogeneous_strategy
 
 
 EVENT_JSON_COLUMNS = ("parameters", "pre_state", "post_state")
@@ -155,15 +157,19 @@ def execute_simulation(
         rules=rules,
     )
     signal_int = int(signal_val)
+    base = heterogeneous_strategy if heterogeneous else default_strategy
     result = run_simulation(
         config,
         experiment_id=experiment_id,
-        strategy_factory=heterogeneous_strategy if heterogeneous else default_strategy,
+        strategy_factory=(lambda i: ManagedStrategy(base(i))) if rules.book else base,
         environment_at=shock_environment(shock_start, signal_int),
     )
     events, states, transitions = tables_from_result(result)
-    orders = build_order_table(events)
+    orders = build_order_table(events, book_mode=rules.book is not None)
     return {
+        "book": book_table(states) if rules.book else None,
+        "audit": audit(events, states, rules) if rules.book else None,
+        "samples": behavior_samples(result) if rules.book else None,
         "events": events,
         "states": states,
         "transitions": transitions,
@@ -184,6 +190,7 @@ def execute_simulation(
             "price_limit_bps": rules.price_limit_bps,
             "fee_bps": rules.fee_bps,
             "heterogeneous": heterogeneous,
+            "book": rules.book,
             "initial_cash_cents": int(initial_cash_cents),
             "initial_shares": int(initial_shares),
             "initial_price_cents": int(initial_price_cents),
@@ -475,6 +482,44 @@ def _render_data_ledger(
     st.dataframe(filtered_orders, width="stretch", height=320)
 
 
+def _render_book(data: dict[str, Any]) -> None:
+    book = data["book"]
+    if book is None:
+        st.info("在左侧勾选“持续订单簿”并运行仿真，即可按时间查看五档报价、委托与冻结资金。")
+        return
+    rules = data["params"]["book"]
+    st.caption(f"订单最多有效 {rules.ttl_steps} 步，每 {rules.session_steps} 步重设参考价。"
+               f"事件回放已核对 {len(data['audit'])} 个快照。")
+    at = st.slider("查看时点（本步已结算）", 0, len(book) - 1, int(book.open_orders.idxmax()))
+    row = book.iloc[at]
+    state = data["states"].iloc[at]
+    a, b, c, d = st.columns(4)
+    a.metric("参考价（分）", int(row.reference_cents))
+    b.metric("最近成交价（分）", int(row.price_cents))
+    c.metric("买卖价差（分）", int(row.spread_cents) if row.two_sided else "缺少双边报价")
+    d.metric("五档失衡", f"{row.imbalance:+.1%}" if pd.notna(row.imbalance) else "空簿")
+    st.subheader("买卖五档")
+    ladder = [{"档位": i, "买量（股）": int(row[f"bid{i}_qty"]),
+               "买价（分）": int(row[f"bid{i}_cents"]) or None,
+               "卖价（分）": int(row[f"ask{i}_cents"]) or None,
+               "卖量（股）": int(row[f"ask{i}_qty"])} for i in range(1, 6)]
+    st.dataframe(pd.DataFrame(ladder).astype("Int64"), hide_index=True, width="stretch")
+    st.line_chart(book.set_index("time")[["bid_depth", "ask_depth"]].rename(
+        columns={"bid_depth": "五档买量", "ask_depth": "五档卖量"}), height=220)
+    st.subheader("投资者可用额度")
+    accounts = [{"投资者": i, "在簿单数": state[f"a{i}_open_orders"],
+                 "冻结现金（分）": state[f"a{i}_reserved_cents"], "可用现金（分）": state[f"a{i}_free_cash_cents"],
+                 "预留卖出量（股）": state[f"a{i}_reserved_sell"], "可卖量（股）": state[f"a{i}_free_sell"]}
+                for i in account_ids(data["states"].columns)]
+    st.dataframe(pd.DataFrame(accounts), hide_index=True, width="stretch")
+    st.subheader("该步发生的事件")
+    events = data["events_display"]
+    st.dataframe(events.loc[events.timestamp == at], width="stretch", hide_index=True)
+    for col, name, label in zip(st.columns(3), ("book", "samples", "audit"), ("五档盘口", "行为样本", "回放核对")):
+        col.download_button("下载" + label, dataframe_to_csv_bytes(data[name]),
+                            file_name=f"{name}.csv", mime="text/csv")
+
+
 def main() -> None:
     st.set_page_config(
         page_title="stock_abm 金融仿真可视化平台",
@@ -519,12 +564,17 @@ def main() -> None:
         arrival_mode = st.selectbox("委托入簿顺序", ("fixed", "random"),
                                    format_func=lambda mode: "按主体编号" if mode == "fixed" else "每步随机排列")
 
+        persistent = st.checkbox("持续订单簿", help="允许跨步挂单、主动撤单和重新报价。")
+        if persistent:
+            ttl = st.number_input("订单有效步数", min_value=1, value=5, step=1)
+            session = st.number_input("固定参考价时段（步）", min_value=1, value=20, step=1)
+
         with st.expander("市场交易规则", expanded=False):
             fee_bps = st.number_input("单边手续费（基点）", min_value=0, max_value=10000, value=0, step=1)
             allow_short = st.checkbox("允许做空", value=False)
             max_short = st.number_input("每人最大空头股数", min_value=1, value=5, step=1,
                                         disabled=not allow_short)
-            limit_enabled = st.checkbox("启用每步涨跌幅限制", value=False)
+            limit_enabled = st.checkbox("启用涨跌幅限制", value=False)
             price_limit_bps = st.number_input("涨跌幅（基点）", min_value=0, value=100, step=1,
                                               disabled=not limit_enabled)
 
@@ -559,7 +609,7 @@ def main() -> None:
             width="stretch",
         )
 
-    if run_clicked or "fee_bps" not in st.session_state.get("sim_data", {}).get("params", {}):
+    if run_clicked or "book" not in st.session_state.get("sim_data", {}):
         with st.spinner("正在运行金融仿真并构建数据表..."):
             st.session_state["sim_data"] = execute_simulation(
                 steps=int(steps),
@@ -573,7 +623,8 @@ def main() -> None:
                 experiment_id=experiment_id.strip() or "baseline",
                 arrival_mode=arrival_mode,
                 rules=MarketRules(allow_short, int(max_short) if allow_short else 0,
-                                  int(price_limit_bps) if limit_enabled else None, int(fee_bps)),
+                                  int(price_limit_bps) if limit_enabled else None, int(fee_bps),
+                                  book=BookRules(int(ttl), int(session)) if persistent else None),
                 shock_start=0 if heterogeneous else int(shock_start), heterogeneous=heterogeneous,
             )
 
@@ -592,13 +643,15 @@ def main() -> None:
         f"{strategy_label} | 单边费率 {params['fee_bps']} 基点 | 手续费账户 {fees} 分"
     )
 
-    tab_overview, tab_accounts, tab_ledger = st.tabs(
-        ["市场概览", "投资者账户", "数据账本"]
+    tab_overview, tab_accounts, tab_book, tab_ledger = st.tabs(
+        ["市场概览", "投资者账户", "五档回放", "数据账本"]
     )
     with tab_overview:
         _render_market_overview(sim_data["events"], sim_data["states"])
     with tab_accounts:
         _render_investor_accounts(sim_data["states"])
+    with tab_book:
+        _render_book(sim_data)
     with tab_ledger:
         _render_data_ledger(
             sim_data["events_display"],

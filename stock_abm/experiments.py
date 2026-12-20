@@ -63,6 +63,8 @@ def run_comparison(
     window_steps: int, output_dir: Path,
 ) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
     """以同一批种子运行固定/随机入簿 × 无/有冲击的四种条件。"""
+    if config.rules.book:
+        raise ValueError("本实验按申报期归组，不能统计跨步成交。持续订单簿实验请使用 prepare.py")
     if config.rules.margin_bps is not None:
         raise ValueError("仓位冲击实验仅适用于股票。类期货请使用 study.py")
     if not seeds or any(type(seed) is not int or seed < 0 for seed in seeds) or len(set(seeds)) != len(seeds):

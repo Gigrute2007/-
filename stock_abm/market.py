@@ -8,6 +8,7 @@ import numpy as np
 
 from agent import Agent
 from asset import Stock
+from book import Quote, book_snapshot, reservations
 from config import Environment, MarketRules
 from event import EventLog
 from order import Action, Order, Side
@@ -72,6 +73,12 @@ class Market:
         self.volume = 0
         self.trade_count = 0
         self._next_order_id = 1
+        self.live: dict[int, Order] = {}
+        self.reference_cents = self.stock.price_cents
+
+    def own_quotes(self, agent_id: int) -> tuple[Quote, ...]:
+        return tuple(Quote(o.order_id, o.side, o.limit_cents, o.remaining, o.submitted_at, o.expires_at)
+                     for o in self.live.values() if o.agent_id == agent_id)
 
     def snapshot(self) -> dict[str, int]:
         """收盘截面。volume 和 trade_count 仅统计刚完成的这一个时间步。"""
@@ -86,6 +93,11 @@ class Market:
         for agent in self.agents.values():
             state[f"a{agent.agent_id}_cash_cents"] = agent.cash_cents
             state[f"a{agent.agent_id}_shares"] = agent.shares
+        if self.rules.margin_bps is not None:
+            for i, agent in self.agents.items():
+                state[f"a{i}_margin_cents"] = (abs(agent.shares) * self.stock.price_cents * self.rules.margin_bps + 9999) // 10000
+        if self.rules.book:
+            state.update(book_snapshot(list(self.live.values()), state, self.rules, self.agents, self.reference_cents))
         return state
 
     def step(
@@ -108,12 +120,18 @@ class Market:
         accepted: list[tuple[Order, int]] = []
         # 先用同一个期初截面逐笔验资。每名主体每步只能下一单，避免重复使用资金。
         for agent_id in sequence:
-            result = self._submit(self.agents[agent_id], actions[agent_id])
+            agent, action = self.agents[agent_id], actions[agent_id]
+            if action.target_order_id is not None and not self._control(agent, action):
+                continue
+            result = self._submit(agent, action)
             if result is not None:
                 accepted.append(result)
 
-        bids: list[Order] = []
-        asks: list[Order] = []
+        # 同一步内先处理撤改单与验资，随后新单依到达顺序和仍有效的旧单撮合。
+        bids = sorted((o for o in self.live.values() if o.side == Side.BUY),
+                      key=lambda o: (-o.limit_cents, o.order_id))
+        asks = sorted((o for o in self.live.values() if o.side == Side.SELL),
+                      key=lambda o: (o.limit_cents, o.order_id))
         for incoming, _ in accepted:
             own_book, other_book = (bids, asks) if incoming.side == Side.BUY else (asks, bids)
             # 对手簿首位是最优报价。同价时先入簿者优先。
@@ -130,6 +148,9 @@ class Market:
                 # bids 从高到低；asks 从低到高。第二排序键统一使用到达序号。
                 own_book.sort(key=lambda o: (-int(o.side) * o.limit_cents, o.order_id))
 
+        if self.rules.book:
+            self._close_book(accepted)
+            return
         for order, submission_id in accepted:
             if order.remaining:
                 unfilled = order.remaining
@@ -145,6 +166,74 @@ class Market:
 
     def _end_step(self) -> None:
         """现货已逐笔交收。类期货子类在这里按期末价统一结算。"""
+
+    def _retire(self, order: Order, event_type: str, reason: str) -> None:
+        del self.live[order.order_id]
+        params = {"order_id": order.order_id, "quantity": order.remaining,
+                  "limit_cents": order.limit_cents, "reason": reason}
+        if event_type == "order_replaced":
+            params["new_order_id"] = self._next_order_id
+        self._record(event_type, order.agent_id, order.side.name.lower(), params,
+                     {"status": "open", "remaining": order.remaining},
+                     {"status": event_type.removeprefix("order_"), "remaining": 0}, order.event_id)
+        order.remaining = 0
+
+    def _control(self, agent: Agent, action: Action) -> bool:
+        """返回是否继续提交替代单。所有权与新单校验均在撤旧单之前完成。"""
+        target = action.target_order_id
+        old = self.live.get(target) if _integer(target) else None
+        cancel = action.side is Side.HOLD
+        if old is None or old.agent_id != agent.agent_id:
+            reason = "unknown_or_foreign_order"
+        elif cancel:
+            reason = None if (_integer(action.limit_cents) and _integer(action.quantity)
+                              and action.limit_cents == action.quantity == 0) else "invalid_cancel"
+        else:
+            reason = self._rejection_reason(agent, action, old.order_id)
+        if reason:
+            unchanged = {"cash_cents": agent.cash_cents, "shares": agent.shares}
+            self._record("order_control_rejected", agent.agent_id, "cancel" if cancel else "replace",
+                         {"target_order_id": _log_value(target), "reason": reason,
+                          "limit_cents": _log_value(action.limit_cents), "quantity": _log_value(action.quantity)},
+                         unchanged, unchanged)
+            return False
+        self._retire(old, "order_cancelled" if cancel else "order_replaced", "agent_request")
+        return not cancel
+
+    def _close_book(self, accepted: list[tuple[Order, int]]) -> None:
+        calendar = self.rules.book
+        self.live.update({order.order_id: order for order, _ in accepted})
+        session_end = self.time % calendar.session_steps == 0
+        for order in list(self.live.values()):
+            if order.remaining == 0:
+                del self.live[order.order_id]
+            elif self.time >= order.expires_at:
+                self._retire(order, "order_expired", "session_end" if session_end else "ttl")
+        self._end_step()
+        if session_end:
+            self.reference_cents = self.stock.price_cents
+        # 盯市与配对减仓可能改变承受能力。先撤该账户最新的挂单，直到风险预算充分。
+        if self.uses_margin:
+            for agent in self.agents.values():
+                pending = [o for o in self.live.values() if o.agent_id == agent.agent_id]
+                while pending and self._book_funding(agent, pending):
+                    self._retire(pending.pop(), "order_risk_cancelled", "margin_recheck")
+        self._check_invariants()
+        state = self.snapshot()
+        if state["two_sided"] and state["spread_cents"] <= 0:
+            raise RuntimeError("收盘盘口仍有未撮合的交叉报价")
+        if any(min(state[f"a{i}_free_cash_cents"], state[f"a{i}_free_sell"]) < 0 for i in self.agents):
+            raise RuntimeError("订单预留超过可用资金或卖出额度")
+
+    def _book_funding(self, agent: Agent, orders: list[Order]) -> str | None:
+        cash, sells = reservations(self.rules, agent.shares, self.stock.price_cents, self.reference_cents, orders)
+        if agent.shares - sells < self.rules.min_shares:
+            return "short_limit_exceeded" if self.rules.allow_short else "insufficient_shares"
+        if self.uses_margin:
+            cash += (abs(agent.shares) * self.stock.price_cents * self.rules.margin_bps + 9999) // 10000
+        if cash > agent.cash_cents:
+            return "insufficient_margin" if self.uses_margin else "insufficient_cash"
+        return None
 
     def _submit(self, agent: Agent, action: Action) -> tuple[Order, int] | None:
         if (action.side is Side.HOLD and _integer(action.quantity) and _integer(action.limit_cents)
@@ -171,25 +260,43 @@ class Market:
             limit_cents=int(action.limit_cents), quantity=int(action.quantity),
             remaining=int(action.quantity),
         )
+        params = {"order_id": order_id, "limit_cents": order.limit_cents, "quantity": order.quantity}
+        if self.rules.book:
+            calendar = self.rules.book
+            end = ((self.time - 1) // calendar.session_steps + 1) * calendar.session_steps
+            order.submitted_at = self.time
+            order.expires_at = min(self.time + calendar.ttl_steps - 1, end)
+            params["expires_at"] = order.expires_at
+            if action.target_order_id is not None:
+                params["replaces_order_id"] = int(action.target_order_id)
         event_id = self._record(
             "buy_order_submitted" if order.side == Side.BUY else "sell_order_submitted",
             agent.agent_id, side_name,
-            {"order_id": order_id, "limit_cents": order.limit_cents, "quantity": order.quantity},
+            params,
             {"status": "absent", "remaining": 0}, {"status": "open", "remaining": order.quantity},
         )
+        order.event_id = event_id
         return order, event_id
 
-    def _rejection_reason(self, agent: Agent, action: Action) -> str | None:
+    def _rejection_reason(self, agent: Agent, action: Action, exclude: int | None = None) -> str | None:
         if not isinstance(action.side, Side) or action.side == Side.HOLD:
             return "invalid_side_or_hold_parameters"
         if not _integer(action.limit_cents) or action.limit_cents <= 0:
             return "invalid_limit_cents"
         if not _integer(action.quantity) or action.quantity <= 0:
             return "invalid_quantity"
-        # 本步全部申报都在第一笔成交之前校验，故参考价统一为步初最近成交价。
-        bounds = self.rules.price_bounds(self.stock.price_cents)
+        # 持续模式在整个交易时段使用同一参考价，单步模式用步初最近成交价。
+        bounds = self.rules.price_bounds(self.reference_cents if self.rules.book else self.stock.price_cents)
         if bounds is not None and not bounds[0] <= int(action.limit_cents) <= bounds[1]:
             return "price_out_of_limit"
+        if self.rules.book:
+            pending = [o for o in self.live.values() if o.agent_id == agent.agent_id and o.order_id != exclude]
+            if any(o.side != action.side and int(action.side) * (int(action.limit_cents) - o.limit_cents) >= 0
+                   for o in pending):
+                return "self_cross"
+            qty = int(action.quantity)
+            pending.append(Order(0, agent.agent_id, action.side, int(action.limit_cents), qty, qty))
+            return self._book_funding(agent, pending)
         # 验的是整单全部成交后的净持仓；部分成交只会使用其中一部分卖出额度。
         if action.side == Side.SELL and agent.shares - int(action.quantity) < self.rules.min_shares:
             return "short_limit_exceeded" if self.rules.allow_short else "insufficient_shares"

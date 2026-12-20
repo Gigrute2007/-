@@ -7,6 +7,7 @@ import numpy as np
 
 from agent import Agent
 from asset import Stock
+from book import depth
 from config import ArrivalMode, Config, Environment, MarketRules
 from event import EventLog
 from market import Market
@@ -80,11 +81,17 @@ def run_simulation(
         environment = environment_at(market.time)
         prices = tuple(state["price_cents"] for state in result.states[-5:])
         actions: dict[int, Action] = {}
+        levels = depth(market.live.values())
+        opening = result.states[-1]
         for agent in market.agents.values():
             view = DecisionView(
                 agent_id=agent.agent_id, cash_cents=agent.cash_cents, shares=agent.shares,
                 price_cents=stock.price_cents, time=market.time, environment=environment, rules=config.rules,
                 previous_price_cents=prices[-2] if len(prices) > 1 else None, recent_prices=prices,
+                reference_cents=opening.get("reference_cents"), book=levels,
+                own_orders=market.own_quotes(agent.agent_id),
+                free_cash_cents=opening.get(f"a{agent.agent_id}_free_cash_cents"),
+                free_sell=opening.get(f"a{agent.agent_id}_free_sell"),
             )
             actions[agent.agent_id] = agent.strategy.decide(view, generators[agent.agent_id])
         # 所有人提交决定后才开始撮合，后决策的主体看不到本步的成交。

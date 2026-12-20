@@ -17,6 +17,21 @@ class Action:
     side: Side
     limit_cents: int = 0
     quantity: int = 0
+    target_order_id: int | None = None
+
+    @classmethod
+    def cancel(cls, order_id: int) -> "Action":
+        return cls(Side.HOLD, target_order_id=order_id)
+
+    @classmethod
+    def replace(cls, order_id: int, side: Side, limit_cents: int, quantity: int) -> "Action":
+        """撤销原余量，以新的总申报量重新排队。校验失败时原单继续有效。"""
+        return cls(side, limit_cents, quantity, order_id)
+
+    @property
+    def operation(self) -> int:
+        """持有、提交、撤单、替换分别编码为 0、1、2、3。"""
+        return (2 if self.target_order_id is not None else 0) + int(self.side != Side.HOLD)
 
 
 @dataclass
@@ -30,3 +45,6 @@ class Order:
     quantity: int
     remaining: int
     filled_amount_cents: int = 0
+    submitted_at: int = 0
+    expires_at: int = 0
+    event_id: int = 0

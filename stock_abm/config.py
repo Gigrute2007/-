@@ -8,6 +8,19 @@ ArrivalMode = Literal["fixed", "random"]
 
 
 @dataclass(frozen=True)
+class BookRules:
+    """跨步订单有效期含申报当步，最迟在本交易时段结束时到期。"""
+
+    ttl_steps: int = 5
+    session_steps: int = 20
+
+    def __post_init__(self) -> None:
+        for value in (self.ttl_steps, self.session_steps):
+            if type(value) is not int or value < 1:
+                raise ValueError("订单有效期和交易时段长度须为正整数")
+
+
+@dataclass(frozen=True)
 class MarketRules:
     """按主体限制最大净空头股数；可用基点限制每步允许申报的价格。"""
 
@@ -16,8 +29,11 @@ class MarketRules:
     price_limit_bps: int | None = None
     fee_bps: int = 0
     margin_bps: int | None = None  # 空值为现货。非空值启用研究用的类期货结算。
+    book: BookRules | None = None  # None 保留原单步模式及其输出格式
 
     def __post_init__(self) -> None:
+        if self.book is not None and not isinstance(self.book, BookRules):
+            raise ValueError("book 必须为 BookRules 实例或 None")
         if type(self.allow_short) is not bool:
             raise ValueError("allow_short 必须是布尔值")
         if type(self.max_short_shares) is not int or self.max_short_shares < 0:
@@ -35,6 +51,9 @@ class MarketRules:
                 raise ValueError("保证金比例须为 1 至 10000 之间的整数基点")
             if not self.allow_short or self.price_limit_bps is None or self.price_limit_bps >= self.margin_bps:
                 raise ValueError("类期货须允许做空，且每步限幅必须小于保证金比例")
+            if (self.book and self.book.session_steps > 1
+                    and self.margin_bps * (10_000 - self.price_limit_bps) < 20_000 * self.price_limit_bps):
+                raise ValueError("保证金率不足以覆盖从时段最低价到最高价的存量空头风险")
 
     def fee(self, notional_cents: int) -> int:
         """每一侧按整单累计成交金额向上取整到分。拆分成交只扣新增部分。"""

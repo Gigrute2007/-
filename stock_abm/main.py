@@ -4,10 +4,10 @@ import argparse
 from importlib.util import find_spec
 from pathlib import Path
 
-from config import Config, MarketRules
+from config import BookRules, Config, MarketRules
 from dataset import export_experiment_metadata, export_tables, tables_from_result
 from simulation import default_strategy, run_simulation, shock_environment
-from strategy import heterogeneous_strategy
+from strategy import ManagedStrategy, heterogeneous_strategy
 
 
 def main() -> None:
@@ -21,6 +21,9 @@ def main() -> None:
     parser.add_argument("--signal", type=int, default=0, help="外部信号（百分点）")
     parser.add_argument("--fee-bps", type=int, default=0, help="买卖双方各自按整单累计成交额缴纳的手续费基点")
     parser.add_argument("--heterogeneous", action="store_true", help="使用随机、追涨、均值回归与成本敏感策略")
+    parser.add_argument("--book", action="store_true", help="启用跨步订单簿、委托维护及五档快照")
+    parser.add_argument("--ttl-steps", type=int, default=5, help="有效步数，含提交当步")
+    parser.add_argument("--session-steps", type=int, default=20, help="固定参考价时段长度")
     parser.add_argument("--shock-start", type=int, default=0, help="从此决策时点起施加信号")
     parser.add_argument("--allow-short", action="store_true", default=defaults.rules.allow_short,
                         help="允许卖空，须同时用 --max-short-shares 指定正整数上限")
@@ -34,12 +37,14 @@ def main() -> None:
     args = parser.parse_args()
     try:
         rules = MarketRules(allow_short=args.allow_short, max_short_shares=args.max_short_shares,
-                            price_limit_bps=args.price_limit_bps, fee_bps=args.fee_bps)
+                            price_limit_bps=args.price_limit_bps, fee_bps=args.fee_bps,
+                            book=BookRules(args.ttl_steps, args.session_steps) if args.book else None)
         config = Config(steps=args.steps, seed=args.seed, num_agents=args.agents, rules=rules,
                         arrival_mode=args.arrival_mode)
         if args.shock_start > config.steps or (args.signal and args.shock_start == config.steps):
             raise ValueError("冲击须在最后一次决策时点或之前开始")
-        strategy_factory = heterogeneous_strategy if args.heterogeneous else default_strategy
+        base = heterogeneous_strategy if args.heterogeneous else default_strategy
+        strategy_factory = (lambda i: ManagedStrategy(base(i))) if args.book else base
         result = run_simulation(config, args.experiment_id, strategy_factory=strategy_factory,
                                 environment_at=shock_environment(args.shock_start, args.signal))
     except ValueError as error:
@@ -47,6 +52,13 @@ def main() -> None:
 
     events, states, transitions = tables_from_result(result)
     export_tables(events, states, transitions, args.output)
+    if args.book:
+        from replay import audit
+        from representation import behavior_samples
+
+        audit(events, states, rules).to_csv(args.output / "audit.csv", index=False, encoding="utf-8-sig")
+        behavior_samples(result).to_csv(args.output / "behavior_samples.csv", index=False, encoding="utf-8-sig")
+        print(f"逐步回放通过，期末仍在簿 {states.open_orders.iloc[-1]} 张委托")
     if not args.no_plots and find_spec("matplotlib") is None:
         print("未安装 Matplotlib，已跳过绘图，全部数据照常导出。")
     elif not args.no_plots:
@@ -56,7 +68,7 @@ def main() -> None:
     # 在 CSV 旁保存复现实验所用的参数、软件版本和决策规则。
     export_experiment_metadata(
         args.output, config, result.experiment_id,
-        {str(i): type(strategy_factory(i)).__name__ for i in range(1, config.num_agents + 1)},
+        {str(i): type(base(i)).__name__ for i in range(1, config.num_agents + 1)},
         {"signal": args.signal, "shock_start": args.shock_start},
     )
     cash_error = (states["total_cash_cents"] - states.at[0, "total_cash_cents"]).abs().max()

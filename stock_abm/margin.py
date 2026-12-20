@@ -27,12 +27,6 @@ class MarginMarket(Market):
     def _required(self, position: int, price: int) -> int:
         return (abs(position) * price * self.rules.margin_bps + 9_999) // 10_000
 
-    def snapshot(self) -> dict[str, int]:
-        state = super().snapshot()
-        for i, agent in self.agents.items():
-            state[f"a{i}_margin_cents"] = self._required(agent.shares, self.stock.price_cents)
-        return state
-
     def _funding_rejection(self, agent: Agent, action: Action) -> str | None:
         price = self.stock.price_cents
         lower, upper = self.rules.price_bounds(price)

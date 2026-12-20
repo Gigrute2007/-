@@ -5,6 +5,7 @@ from typing import Protocol
 
 import numpy as np
 
+from book import Depth, Quote
 from config import Environment, MarketRules
 from order import Action, Side
 
@@ -22,6 +23,11 @@ class DecisionView:
     rules: MarketRules = MarketRules()
     previous_price_cents: int | None = None
     recent_prices: tuple[int, ...] = ()
+    reference_cents: int | None = None
+    book: Depth = Depth()
+    own_orders: tuple[Quote, ...] = ()
+    free_cash_cents: int | None = None
+    free_sell: int | None = None
 
 
 class Strategy(Protocol):
@@ -66,7 +72,7 @@ class RuleStrategy:
 
         # 给出约 1% 的成交余地，且最小价差为 1 分。用买入限价验算预算。
         tick_allowance = max(1, view.price_cents // 100)
-        bounds = view.rules.price_bounds(view.price_cents)
+        bounds = view.rules.price_bounds(view.reference_cents or view.price_cents)
         if gap > 0:
             limit = view.price_cents + tick_allowance
             if bounds is not None:
@@ -91,7 +97,7 @@ def _directional_order(view: DecisionView, rng: np.random.Generator, signal: int
     side = Side.BUY if signal > 0 else Side.SELL
     price = view.price_cents
     limit = max(1, price + int(side) * max(1, price // 100))
-    bounds = view.rules.price_bounds(price)
+    bounds = view.rules.price_bounds(view.reference_cents or price)
     if bounds is not None:
         limit = min(bounds[1], max(bounds[0], limit))
     return Action(side, limit, int(rng.integers(1, 9)))
@@ -146,3 +152,25 @@ def heterogeneous_strategy(agent_id: int) -> Strategy:
     """每四人一组，避免把某类策略全部固定在一端。"""
     kinds = (RandomStrategy, MomentumStrategy, MeanReversionStrategy, CostSensitiveStrategy)
     return kinds[(agent_id - 1) % len(kinds)]()
+
+
+@dataclass(frozen=True)
+class ManagedStrategy:
+    """管理一张在簿委托。仍由底层策略决定期望的方向、限价和数量。"""
+
+    base: Strategy
+
+    def decide(self, view: DecisionView, rng: np.random.Generator) -> Action:
+        desired = self.base.decide(view, rng)
+        if not view.own_orders:
+            return desired
+        old = view.own_orders[0]
+        # 让旧单至少再排一轮。之后若不再想交易则主动撤单。
+        if view.time == old.submitted_at:
+            return Action(Side.HOLD)
+        if desired.side == Side.HOLD:
+            return Action.cancel(old.order_id)
+        # 同向小幅变价时保留旧单的排队优先权，其他情况改价或换向重报。
+        if desired.side == old.side and abs(desired.limit_cents - old.limit_cents) * 200 <= view.price_cents:
+            return Action(Side.HOLD)
+        return Action.replace(old.order_id, desired.side, desired.limit_cents, desired.quantity)

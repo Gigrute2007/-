@@ -1,6 +1,8 @@
 # 从股票到类期货的多智能体仿真实验
 
-最新的[规则与行为对照图](example/sensitivity/sensitivity.png)及[按种子配对的结果](example/sensitivity/effects.csv)见第 11 节。第 10 节说明多规则股票与简化合约实验的训练样本和测试方法。原有股票入口继续保留。
+**第 12 节给出了神经网络训练前的完整流程**，包括[五档盘口图](example/book/imbalance.png)、[行为样本字典](example/book/dictionary.csv)、[配对结果](example/book/paired.csv)和可复查的失败案例。运行 `python prepare.py --quick --output results/check` 可以先做一次小规模检查。项目目前没有训练神经网络。
+
+第 1 至 9 节介绍默认单步股票市场。第 10 节说明股票向类期货迁移的首次预实验，第 11 节介绍[制度与行为对照](example/sensitivity/sensitivity.png)。三个阶段分别使用独立的实验设置。
 
 想直接看结果，可打开[单次委托明细](example/orders.csv)和[四组对照图](example/comparison/comparison.png)。下文第 6 节给出命令行与网页端的运行方法，第 7 节用实际数据解释申报量、成交量和到期量的关系。
 
@@ -93,10 +95,14 @@ main.py（单次命令行）、experiments.py（四组对照）、app.py（交�
   ├─ simulation.py   建立 Agent、Stock、Market 和 EventLog，推进时间
   │    ├─ strategy.py    各主体根据期初观察生成 Action
   │    ├─ market.py      联合动作 → 验资 → Order → 撮合与结算
+  │    │    ├─ book.py              多步挂单预留及五档统计
+  │    │    ├─ margin.py            合约的盯市结算与配对减仓
   │    │    ├─ agent.py、asset.py    更新账户及最近成交价
   │    │    └─ event.py             保存逐笔事件和关联编号
   │    └─ SimulationResult   返回动作、环境、事件及每个时间步的状态快照
   ├─ dataset.py         对齐事件、订单、状态、转移四张表并提供 X、Y 提取函数
+  ├─ replay.py          由初始状态和事件重建账户，核对每个时间步
+  ├─ prepare.py         调用 representation.py 与 fields.py 生成样本、字典和基线
   └─ visualization.py   命令行生成市场图、账户图或批量对照图
 ```
 
@@ -112,6 +118,8 @@ stock_abm/
 ├── order.py
 ├── event.py
 ├── market.py
+├── book.py
+├── replay.py
 ├── simulation.py
 ├── dataset.py
 ├── visualization.py
@@ -122,6 +130,8 @@ stock_abm/
 ├── sensitivity.py
 ├── margin.py
 ├── representation.py
+├── fields.py
+├── prepare.py
 ├── app.py
 ├── run_app.cmd
 ├── stop_app.cmd
@@ -131,6 +141,8 @@ stock_abm/
 │   ├── test_experiments.py
 │   ├── test_study.py
 │   ├── test_sensitivity.py
+│   ├── test_book.py
+│   ├── test_prepare.py
 │   ├── test_market.py
 │   └── test_simulation.py
 └── example/
@@ -139,6 +151,7 @@ stock_abm/
     ├── comparison/    # 四组对照的三张汇总表和一张图
     ├── study/         # 跨规则实验汇总、配置、行为样本节选和配对图
     ├── sensitivity/   # 单因素规则、行为对照与策略分组检验
+    ├── book/          # 持续订单簿实验设置、字典、指标与图
     ├── market_states.csv
     ├── transitions.csv
     ├── experiment.json
@@ -231,6 +244,8 @@ python3.12 -m venv .venv
 | [test_experiments.py](tests/test_experiments.py) | 委托跨价成交与到期、拒单、损坏日志、跨实验回读、零分母、冲击窗口、配对差值、复现及防止覆盖已有数据 |
 | [test_study.py](tests/test_study.py) | 手续费预留与拆单、跨期盈亏、保证金拒单与减仓、时间泄露、比例变换、训练预算和目标种子隔离 |
 | [test_sensitivity.py](tests/test_sensitivity.py) | 单因素配对、零费率等价、随机流、突破策略、成交率分母、混淆矩阵、重采样和完整实验 |
+| [test_book.py](tests/test_book.py) | 跨步成交、预留、撤改、时段限幅、保证金复核、盘口及回放 |
+| [test_prepare.py](tests/test_prepare.py) | 标签可见时点、跨种子隔离、特征对照、等量训练、标准化和损坏文件检测 |
 
 随附示例使用默认规则、10 名投资者和种子 42，共运行 100 步。
 
@@ -317,7 +332,7 @@ print(orders.groupby("side")["filled_quantity"].sum())  # 买、卖各 351 股
 - **外部冲击与真实数据。** `environment_at(t)` 只需返回一个 `Environment`。例如 `run_simulation(Config(), "shock", environment_at=lambda t: Environment(signal=5 if t >= 50 else 0))` 会从决策时点 50 起将规则投资者的目标仓位提高 5 个百分点。接入真实信息时应按当时可见时间对齐，再把新字段加入环境和导出表。涉及手续费、停牌等制度变化时，还需在 `Market.step` 中实现相应规则和记账。
 - **产品与事件扩展。** `Config.asset_id` 可指定当前实验标的，`Market` 接收独立的 `Stock` 实例，事件带产品编号。一个市场内同时交易多只股票仍需按 `asset_id` 管理持仓、路由订单和分设订单簿，并检查共享现金的预留。新事件可以复用 `EventLog.record`；在规则发生处提供前后状态与父事件号，再补充类型说明、作图标签和相应测试。
 - **入簿顺序与可见信息。** `supervised_xy` 继续只提取 `state_*`、`action_*`、`env_*` 作为输入。实际随机入簿顺位在决策完成后生成，事前预测不能使用它。若研究已知顺序下的撮合重放，应另传顺位和交易规则。跨规则训练还需将已知规则数值化，区分无限幅与零涨跌幅。
-- **解释范围。** 每个市场仅有一种标的，每人每步至多一条指令，订单仅当步有效。默认策略与编号绑定，固定入簿可能让不同策略的排队位置存在系统差异。随机入簿可以检验结果对顺序的敏感度。当前只使用模拟数据和简单统计对照。
+- **解释范围。** 每个市场仅有一种标的，每人每步至多一条指令。默认订单仅当步有效，第 12 节可以开启持续订单簿。默认策略与编号绑定，固定入簿可能让不同策略的排队位置存在系统差异。随机入簿可以检验结果对顺序的敏感度。当前只使用模拟数据和简单统计对照。
 
 ## 10. 多规则行为预测预实验
 
@@ -417,3 +432,97 @@ print(X.shape, y.shape)  # (8640, 21) (8640, 4)
 - [strategy_summary.csv](example/sensitivity/strategy_summary.csv) 和 `strategy_by_seed.csv` 统计整场交易。参与率为申报次数除以决策次数，拒单率为拒单数除以申报数，成交率按成交数量除以受理申报数量计算。分母为零时留空。峰值杠杆取每次实验所有期末账户中最大的名义头寸绝对值与盯市后现金之比，再对种子取均值。
 - [performance_summary.csv](example/sensitivity/performance_summary.csv) 和 `confusion_by_seed.csv` 仅按最后 20 步的买、持有、卖意图评分，包含遭拒的申报。混淆矩阵按实际方向分行、预测方向分列。策略标签只用于分组统计。准确率以 % 计，`vs_hold_pp` 为模型减始终持有的百分点差值，`accuracy_gain_pp` 为多规则减单规则的百分点差值。
 - [paired.csv](example/sensitivity/paired.csv) 是每个种子的处理组减对照组。[effects.csv](example/sensitivity/effects.csv) 给出均值、四分位数、正负方向次数及均值的 95% 百分位重采样区间。每次重采样完整的种子差值，共 5,000 次。区间描述测试种子的波动，未涵盖重新训练或多重比较的影响。只有 1 个有效种子时不报告区间。
+
+## 12. 持续订单簿与神经网络训练前验收
+
+**研究问题**　同一套股票行为模型，换交易规则后还能分清买入、卖出和无方向申报吗？先在可回放的模拟市场检验数据，再用简单模型测量困难程度。这里预测的是程序生成的申报意图。真实行情和神经网络均未接入。
+
+### 最短运行路径
+
+在项目目录中用第 6 节的环境运行。每次运行 `prepare.py` 生成数据需指定空目录。只想查阅已有数据可以直接用 `--verify-only`。
+
+```bash
+python -m unittest discover -s tests -v
+python main.py --book --heterogeneous --agents 12 --arrival-mode random --price-limit-bps 150 --fee-bps 20 --ttl-steps 5 --session-steps 20 --output results/book_demo
+python replay.py results/book_demo
+python prepare.py --output results/book_ready --save-runs
+python prepare.py --output results/book_ready --verify-only
+python replay.py results/book_ready/runs/test-unseen-360
+python replay.py results/book_ready/runs/test-contract-360
+```
+
+- 第一条仿真命令演示单个股票市场，采用 `main.py` 默认初始账户。批量实验另按第 10 节配平个人初始权益，使用 12 名投资者、四种各 3 人的策略和随机入簿。两者的账户设置不同。
+- `prepare.py` 默认完整运行，保留每个分区各场景首个种子的逐笔文件。`--save-runs` 保留全部 174 条轨迹。`--quick` 仅运行 18 条，测试只有一个种子，区间留空。`--no-plots` 跳过画图。
+- 网页端沿用第 6 节的 Streamlit 环境。运行 `python -m streamlit run app.py` 或双击 `run_app.cmd`，勾选“持续订单簿”后运行。在盘口页拖动时点，核对五档、可用余额及对应事件。批量和合约实验使用命令行。
+- [replay.py](replay.py) 从初始账户和事件重算逐步结果，核对订单优先级、成交前后状态、转账、费用、盯市、净头寸及盘口。若提供 `orders.csv`、`book.csv`，也核对这两张派生表。回放复用预留与深度公式，不重跑策略，也不判断每条被拒指令是否本应被拒。这个检查与从种子重新仿真互为补充。
+
+### 挂单怎样跨越时间步
+
+1. 不开 `--book` 时保留旧逻辑。开启后，`MarketRules.book=BookRules(5, 20)` 让订单最多存续 5 步，含提交当步。时段长度为 20 步，整个时段按开场参考价限幅。每个时段最后一步先完成撮合，再清理挂单，以下一时段开场前的最后成交价重设参考价。没有成交时价格保持不变。
+2. 第 t 次决策只读快照 t，交易结果记录在 t+1。各人每步可持有、提交、撤单或撤旧重报。市场先校验撤改、预留和新单，再按到达序号逐笔撮合。旧单按价格优先、同价按入簿顺序优先，成交使用先入簿者的限价。改量、改价或换向成功后获得新编号，排队时间重算。越权、资金不足或改价越界均保留原单。账户不能与自己的挂单交叉成交。
+3. [book.py](book.py) 汇总同价剩余量，展示最优五档。第六档及更深委托仍参与撮合。买单按剩余限价金额加累计手续费增量预留，卖单占用持仓及许可的空头额度。冻结额仍属原账户，统计现金总量时不可重复相加。合约还核验头寸保证金和价格带两端的最坏损失，结算后如需释放风险，先撤最新挂单。
+4. [strategy.py](strategy.py) 的 `ManagedStrategy` 为每人管理一张有效单。首次挂单后多等一轮，此后若底层策略选择持有则申请撤单，同向且价差不超过当前价的 0.5% 时保留原单，其他情形尝试撤旧重报。自定义策略可跨步累积多张挂单，交易所按合计金额和数量检查。
+5. `order_cancelled` 是主动撤单，`order_replaced` 通过新旧编号关联替换，`order_control_rejected` 是撤改请求失败，`order_risk_cancelled` 是风险复核撤单。`order_expired` 的原因区分有效期结束和时段结束。仿真若恰好在时段中间结束，未到期余量记入 `remaining_quantity`。只统计 `trade` 计算成交量。
+6. 完整市场状态还包含队列、每张单的余量、优先次序、累计成交额及到期时点。五档快照是有限观测，单靠五档无法还原全部队列。重建队列要用逐笔事件。
+
+### 两笔可手算的交易
+
+从首个测试种子的文件中抽查了以下记录。金额均以分计，费率为每侧 20 基点。
+
+| 文件夹与编号 | 计算 | 快照结果 |
+|---|---|---|
+| `test-unseen-360`，3 号投资者，买单 504 | 第 76 步成交事件 1975 买 3 股，每股 992。第 77 步事件 1987 再买 4 股，每股 1,008。总价 7,008，整单费向上取整为 15，分两次扣 6 和 9。 | 第 76 步现金 14,145，冻结 4,041，可用 10,104。第 77 步余量为零，持股由初始核对时的 3 股增至 10 股。现金 17,127 − 7,008 − 15 = 10,104。 |
+| `test-contract-360`，1 号投资者，成交事件 484 | 第 19 步末多头 4 份，结算价 1,008。第 20 步按 991 卖出全部 4 份。盈亏 4 × (991 − 1,008) = −68，另扣手续费 8。 | 现金 19,961 − 68 − 8 = 19,885，净头寸与保证金归零。名义成交额 3,964 不计为现金收入。 |
+
+### 样本、字段和数据划分
+
+[实验清单](example/book/manifest.json)保留全部规则。每条轨迹跑 100 步，先走完预热期，再按下表截取。不同分区不共享种子，同一时点的 12 个主体全部留在同一分区。相同种子的各个场景共享入簿顺序，市场反馈可以改变后续决策。
+
+| 用途 | 种子 | 取用的决策时点 | 轨迹 | 样本行数 |
+|---|---|---|---:|---:|
+| 训练候选池 | 300–311 | 0–59 | 36 | 25,920 |
+| 验证 | 330–335 | 60–79 | 18 | 4,320 |
+| 测试 | 360–379 | 80–99 | 120 | 28,800 |
+
+训练和验证使用第 10 节的 `base`、`fee`、`tight` 三种股票规则。单规则训练只选 `base`，多规则训练按种子轮流选三种规则之一。双方各用 **8,640 行**，共享部分基准轨迹。测试场景在原有四组上增加两组对照。三组股票都用 20 基点费率与 150 基点限幅，`rolling` 每步重设参考价、有效 1 步，`fixed` 每 20 步重设、有效 1 步，`unseen` 每 20 步重设、有效 5 步。前两组决策时盘口必为空，不表示交易中没有报价。
+
+- `behavior_samples.csv` 共 59,040 行。[字典](example/book/dictionary.csv)标明全部 58 列的含义、可见时点和单位。`sample_index.csv` 的行序与 `ready.npz` 完全相同。主键为实验号、决策时点和主体编号。输入白名单排除了身份、策略名、当期入簿顺序和当期结果。
+- `y_side` 依次用 −1、0、1 表示卖、无方向申报、买。0 同时含持有与撤单。`y_operation` 用 0、1、2、3 区别持有、新单、撤单、替换。方向包含被拒的申报意图。只有 `y_has_order=1` 才使用报价积极度和相对规模两个目标。
+- `ratio_rules` 使用 30 列比例化或无量纲特征，`raw_rules` 把其中 15 列换成分、股或合约份数等原量纲。`ratio_plain` 和 `raw_plain` 各留 15 列，同时去掉规则与直接派生的边界距离、可用额度、冻结及时段进度。其余状态仍可能间接体现规则。
+- 每种训练方案单独计算均值和总体标准差，常数列使用缩放系数 1。训练、验证、测试均沿用所选训练统计量。原始数组还未标准化，下面的读取函数会完成标准化。用 `--verify-only` 核对样本表、索引、清单行数、矩阵、标签、划分及训练统计量。
+
+```python
+from pathlib import Path
+import numpy as np
+from prepare import load_split
+
+path = Path("results/book_ready/ready.npz")
+for split in ("train", "validation", "test"):
+    X, Y = load_split(path, "multi", "ratio_rules", split)
+    print(split, X.shape, Y.shape)  # 8640、4320、28800 行，30 列输入，5 列目标
+with np.load(path, allow_pickle=False) as arrays:
+    print(arrays["targets"])  # y_side, y_aggressiveness, y_size, y_has_order, y_operation
+```
+
+### 结果与失败案例
+
+本轮 [174 条轨迹](example/book/runs.csv)共 17,400 步、58,398 笔成交。逐步回放后，含手续费账户的现金总量最大偏差为 0 分，股票净股数和合约多空净额最大偏差均为 0。主动撤单 4,462 次，成功替换 10,746 次，到期 13,781 次。正式样本没有触发风险撤单，该分支另有手算测试。
+
+![未见参数股票和类期货的五档失衡分组](example/book/imbalance.png)
+
+[盘口统计](example/book/liquidity.csv)以决策时点为分母，价差只在双边同时存在时计算。未见参数股票与类期货分别有 74.0% 和 73.5% 的时点缺少双边报价，空簿占比均为 6.0%。[分组表](example/book/imbalance.csv)分别列全体决策和本人没有旧单的决策。图中每个时点贡献 12 条相关记录，不能把它们当成独立观测。策略和历史路径都能影响盘口，图只描述关联。
+
+[方向基线](example/book/baseline_summary.csv)比较始终预测无方向、训练频率、重复上一方向、条件频率，以及四组输入的岭回归。后者用 NumPy 对三列独热目标求闭式解，惩罚系数固定为训练行数的 0.01 倍。预测得分负值截为零，再按行归一化。Brier 分数按三类概率平方误差之和取均值，越低越好。价格沿用前值的平均绝对误差另以基点记录在盘口统计中。
+
+| 多规则训练 | 未见参数股票准确率 | 类期货准确率 | 类期货 Brier |
+|---|---:|---:|---:|
+| 始终无方向 | 40.92% | 42.02% | 1.1596 |
+| 条件频率 | 44.56% | 45.08% | 0.6222 |
+| 比例化，去掉规则及直接派生量 | 52.08% | 50.17% | 0.6148 |
+| 比例化，含规则及直接派生量 | 52.67% | 39.73% | 0.8763 |
+
+[按种子配对](example/book/paired.csv)后，加入规则及直接派生量在未见参数股票上平均提升 0.58 个百分点，95% 重采样区间约为 0.00 至 1.17。在类期货上平均下降 10.44 个百分点，区间为 −12.10 至 −8.71，20 个种子全部下降。区间固定训练结果，以同一测试种子的差值整体重采样 5,000 次。表中准确率上升和 Brier 下降均记为正向改善。
+
+**为什么要看每一类预测？** 类期货 4,800 次决策中有 1,417 次实际买入申报，含规则的比例化模型一次也没预测为买入。[取值范围检查](example/book/feature_shift.csv)显示，可卖额度比例 `x_free_sell` 有 99.98% 超出股票训练范围。它在归一化前对平均买卖得分差的贡献约为 −1.61，是目前观察到的主要偏移。不同市场还同时改变了初始持仓、空头额度和结算方式，这个分解只解释线性模型的输出。
+
+种子 360 至 379 的结果已经查看。后续可在开发数据中分别检验空头额度、可卖余额与保证金占用的表示方式，预先固定指标与规则，另留未查看种子复核。未来的模型可直接读取上述 X、Y。现阶段没有训练神经网络，也没有验证真实市场预测能力。

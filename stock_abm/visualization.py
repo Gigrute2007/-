@@ -28,6 +28,10 @@ EVENT_LABELS = {
     "position_transfer": "Position transfer",
     "variation_margin": "Mark-to-market",
     "margin_reduction": "Margin reduction",
+    "order_cancelled": "Agent cancellation",
+    "order_replaced": "Cancel and replace",
+    "order_risk_cancelled": "Risk cancellation",
+    "order_control_rejected": "Control rejected",
 }
 AGENT_COLORS = (
     "#24658a", "#d15a35", "#31865a", "#7352a2", "#b78414",
@@ -216,6 +220,60 @@ def plot_sensitivity(output_dir: Path) -> Path:
             fig.text(.043, .10 - .05 * k, line, color=small, fontsize=9.8)
         path = output_dir / "sensitivity.png"
         canvas.print_figure(path, dpi=145)
+        return path
+
+
+def plot_imbalance(output_dir: Path) -> Path:
+    """按决策前的五档分组，画出股票和类期货的申报倾向，单列无报价的情形。"""
+    data = pd.read_csv(output_dir / "imbalance.csv")
+    stats = pd.read_csv(output_dir / "liquidity.csv").set_index("scenario")
+    buckets = ["ask_only", "ask_heavy", "balanced", "bid_heavy", "bid_only", "empty"]
+    fonts = {item.name for item in font_manager.fontManager.ttflist}
+    font = next((name for name in ("Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC", "SimHei")
+                 if name in fonts), None)
+    labels = (["仅卖盘", "卖盘偏厚", "相近平衡", "买盘偏厚", "仅买盘", "空簿"] if font else
+              ["Ask only", "Ask heavy", "Balanced", "Bid heavy", "Bid only", "Empty"])
+    ink, grey = "#152e47", "#455f74"
+    with rc_context({"font.family": font or "DejaVu Sans", "axes.unicode_minus": False}):
+        fig = Figure(figsize=(13, 6.6), facecolor="white")
+        canvas = FigureCanvasAgg(fig)
+        axes = fig.subplots(1, 2, sharey=True)
+        fig.subplots_adjust(left=.055, right=.97, bottom=.25, top=.69, wspace=.13)
+        fig.text(.045, .90, "五档盘口与下一步买卖申报" if font else "Order directions by opening depth",
+                 fontsize=20, color=ink, weight="bold")
+        fig.text(.045, .827, "按决策前可见的挂单量分组，柱高为该组全部决策中的申报占比（%）" if font else
+                 "Share of all decisions in each group (%) by depth observed before submission", fontsize=11, color=grey)
+        top = max(45, data[["buy_rate", "sell_rate"]].max().max() * 100 + 8)
+        for ax, key, title in zip(axes, ["unseen", "contract"],
+                                  ["未见参数股票", "类期货合约"] if font else ["Unseen stock rules", "Contract"]):
+            table = data[(data.scenario == key) & (data.segment == "all")].set_index("bucket").reindex(buckets)
+            missing = stats.loc[key, "no_two_sided_pct"]
+            caption = f"缺少双边报价 {missing:.1f}%" if font else f"No two-sided quote {missing:.1f}%"
+            ax.set_title(f"{title}    /    {caption}", loc="left", pad=14, color=ink, fontsize=12, weight="bold")
+            for field, shift, color, label in [("buy_rate", -.19, "#007e82", "买入" if font else "Buy"),
+                                               ("sell_rate", .19, "#c35822", "卖出" if font else "Sell")]:
+                values = table[field] * 100
+                bars = ax.bar([i + shift for i in range(len(table))], values, .36, color=color, label=label)
+                ax.bar_label(bars, labels=[f"{v:.1f}" if pd.notna(v) else "" for v in values],
+                             padding=3, color=ink, fontsize=8)
+            ticks = [label + "\n" + (f"n={n:.0f}" if pd.notna(n) else "n=0")
+                     for label, n in zip(labels, table.decisions)]
+            ax.set_xticks(range(len(table)), ticks)
+            ax.set_ylim(0, top)
+            ax.tick_params(length=0, pad=7, labelsize=9, colors=grey)
+            ax.spines[:].set_visible(False)
+            ax.grid(axis="y", color="#e0e8ee")
+            ax.set_axisbelow(True)
+        axes[1].legend(bbox_to_anchor=(1, 1.55), loc="upper right", frameon=False, ncol=2)
+        n = int(stats.loc["unseen", "seeds"])
+        notes = ([f"每个市场使用 {n} 个测试种子。n 为决策数，含未发单和撤单。买卖申报含改单和被拒申请，不能据此推断成交或因果关系。",
+                  "双边失衡度为买卖五档量之差除以总量，介于 −0.2 至 0.2 记为相近平衡。缺少双边报价含单边与空簿。"] if font else
+                 [f"{n} test seeds per market. n counts all decisions. Submissions include replacements and rejections.",
+                  "Balanced means (bid - ask) / (bid + ask) within [-0.2, 0.2]. Missing quotes include one-sided and empty books."])
+        for i, note in enumerate(notes):
+            fig.text(.045, .105 - .05 * i, note, color=grey, fontsize=10)
+        path = output_dir / "imbalance.png"
+        canvas.print_figure(path, dpi=140)
         return path
 
 

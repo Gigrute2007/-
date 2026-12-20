@@ -24,6 +24,7 @@ EVENT_TYPES = (
     "buy_order_submitted", "sell_order_submitted", "trade", "order_rejected",
     "order_expired", "asset_transfer", "cash_transfer", "price_update",
     "fee_transfer", "position_transfer", "variation_margin", "margin_reduction",
+    "order_cancelled", "order_replaced", "order_control_rejected", "order_risk_cancelled",
 )
 
 
