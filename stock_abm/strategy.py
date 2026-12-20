@@ -113,13 +113,33 @@ class MeanReversionStrategy:
         return _directional_order(view, rng, gap)
 
 
+@dataclass(frozen=True)
 class CostSensitiveStrategy:
     """每步先抽取报价和可接受的单边费率，再决定是否发送委托。"""
 
+    react_to_fee: bool = True
+
     def decide(self, view: DecisionView, rng: np.random.Generator) -> Action:
         action = RandomStrategy().decide(view, rng)
+        # 关闭行为反应时仍抽取同一随机数，保留和原策略逐步配对的随机序列。
         willingness_bps = int(rng.integers(1, 61))
-        return action if willingness_bps > view.rules.fee_bps else Action(Side.HOLD)
+        if self.react_to_fee and willingness_bps <= view.rules.fee_bps:
+            return Action(Side.HOLD)
+        return action
+
+
+class BreakoutStrategy:
+    """只在最近已知价格突破此前四个价格的区间时跟随交易，供未见策略检验。"""
+
+    def decide(self, view: DecisionView, rng: np.random.Generator) -> Action:
+        if len(view.recent_prices) < 5:
+            return Action(Side.HOLD)
+        previous = view.recent_prices[-5:-1]
+        if view.price_cents > max(previous):
+            return _directional_order(view, rng, 1)
+        if view.price_cents < min(previous):
+            return _directional_order(view, rng, -1)
+        return Action(Side.HOLD)
 
 
 def heterogeneous_strategy(agent_id: int) -> Strategy:

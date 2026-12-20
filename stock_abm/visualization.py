@@ -152,6 +152,73 @@ def plot_results(events: pd.DataFrame, states: pd.DataFrame, output_dir: Path) -
     return [market_path, portfolio_path]
 
 
+def plot_sensitivity(output_dir: Path) -> Path:
+    """左图按种子配对分解成交量，右图展示策略变化后的方向预测与持有基准。"""
+    pairs = pd.read_csv(output_dir / "paired.csv")
+    scores = pd.read_csv(output_dir / "performance_summary.csv")
+    group = scores[(scores.scenario == "contract_breakout") & (scores.pool == "multi")].set_index("strategy")
+    fonts = {f.name for f in font_manager.fontManager.ttflist}
+    font = next((f for f in ("Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC", "SimHei")
+                 if f in fonts), None)
+    n = pairs.seed.nunique()
+    ink, small, blue, teal = "#152f49", "#476078", "#2363a2", "#067965"
+    with rc_context({"font.family": font or "DejaVu Sans", "axes.unicode_minus": False}):
+        fig = Figure(figsize=(13, 6), facecolor="white")
+        canvas = FigureCanvasAgg(fig)
+        left, right = fig.subplots(1, 2)
+        fig.subplots_adjust(left=.135, right=.915, top=.65, bottom=.23, wspace=.56)
+        fig.text(.043, .88, "交易规则与投资者行为的两组对照" if font else "Rule and behavior controls",
+                 color=ink, fontsize=19, weight="bold")
+        fig.text(.043, .808, (f"{n} 个配对种子    /    每次 100 步、12 名投资者    /    全部结果来自模拟市场"
+                              if font else f"{n} paired seeds    /    100 steps, 12 agents per run    /    Simulation only"),
+                 fontsize=11, color=small)
+        left.set_title("股票成交量变化（股）" if font else "Stock volume change (shares)",
+                       fontsize=13, loc="left", color=ink, weight="bold", pad=24)
+        left.axvline(0, color="#7791ab", linestyle="--", lw=1)
+        for k, key in enumerate(("fee_0_to_40", "fee_settlement", "fee_behavior")):
+            values = pairs.loc[pairs.contrast == key, "volume"]
+            y = 2 - k
+            left.scatter(values, [y + (i % 7 - 3) * .053 for i in range(n)],
+                         s=24, c=blue, edgecolors="none", alpha=.37)
+            left.scatter(values.mean(), y, c=ink, marker="D", s=90, edgecolors="white", zorder=4)
+            left.text(1.04, y, f"{values.mean():+.1f}", transform=left.get_yaxis_transform(),
+                      va="center", color=ink, weight="bold")
+        left.set_yticks([2, 1, 0], ["总变化", "仅扣费", "再启用行为反应"] if font
+                        else ["Total", "Fees only", "Behavior"])
+        left.set_ylim(-.5, 2.5)
+        left.xaxis.set_major_locator(MaxNLocator(nbins=5, integer=True))
+        right.set_title("类期货方向准确率（%）" if font else "Contract accuracy (%)",
+                        fontsize=13, loc="left", color=ink, weight="bold", pad=24)
+        keys = ["all", "BreakoutStrategy", "MeanReversionStrategy", "RandomStrategy", "CostSensitiveStrategy"]
+        for k, key in enumerate(keys):
+            row = group.loc[key]
+            y = 4 - k
+            right.barh(y + .145, row.accuracy_pct, .23, color=teal,
+                       label=("多规则模型" if font else "Multi-regime") if not k else None)
+            right.barh(y - .145, row.always_hold_pct, .23, color="#acc0d1",
+                       label=("始终猜持有" if font else "Always hold") if not k else None)
+            right.text(1.03, y, f"{row.vs_hold_pp:+.2f}", va="center",
+                       transform=right.get_yaxis_transform(), color=ink, weight="bold")
+        right.set_yticks(range(4, -1, -1), ["全部主体", "突破型", "均值回归型", "随机型", "成本敏感型"]
+                         if font else ["All", "Breakout", "Reversion", "Random", "Cost-sensitive"])
+        right.set_xlim(0, 100)
+        right.legend(loc="lower right", bbox_to_anchor=(1.04, .98), frameon=False, ncol=2, fontsize=9)
+        for ax in (left, right):
+            ax.spines[:].set_visible(False)
+            ax.grid(axis="x", color="#e3ebf0")
+            ax.set_axisbelow(True)
+            ax.tick_params(length=0, pad=8, colors=small)
+        notes = (["左图将单边费率从 0 调至 40 基点。先关闭行为反应只扣费，再开启成本敏感型的少报单规则。浅色点代表种子，菱形和右侧数字为均值。",
+                  "右图将追涨型换为训练时未见的突破型。末 20 步按实际买、卖、持有评分，右侧数字为模型相对始终猜持有的差值（百分点）。"]
+                 if font else ["Left: 0 to 40 bps per side, first charging the fee, then enabling a participation filter. Diamonds show means.",
+                               "Right: breakout replaces momentum. Labels show accuracy minus always hold in percentage points over the final 20 steps."])
+        for k, line in enumerate(notes):
+            fig.text(.043, .10 - .05 * k, line, color=small, fontsize=9.8)
+        path = output_dir / "sensitivity.png"
+        canvas.print_figure(path, dpi=145)
+        return path
+
+
 def plot_study(pairs: pd.DataFrame, output_dir: Path) -> Path:
     """把两组对照按种子配对。两张图都让正数代表多规则样本有利。"""
     fonts = {item.name for item in font_manager.fontManager.ttflist}

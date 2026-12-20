@@ -1,0 +1,247 @@
+{
+  "first_seed": 200,
+  "seeds": 30,
+  "training_seeds": [
+    42,
+    53
+  ],
+  "training_rows_per_model": 8640,
+  "steps": 100,
+  "forecast_times": [
+    80,
+    99
+  ],
+  "scenarios": {
+    "stock": {
+      "rules": {
+        "allow_short": false,
+        "max_short_shares": 0,
+        "price_limit_bps": 150,
+        "fee_bps": 20,
+        "margin_bps": null
+      },
+      "behavior": "standard"
+    },
+    "free": {
+      "rules": {
+        "allow_short": false,
+        "max_short_shares": 0,
+        "price_limit_bps": 150,
+        "fee_bps": 0,
+        "margin_bps": null
+      },
+      "behavior": "standard"
+    },
+    "free_passive": {
+      "rules": {
+        "allow_short": false,
+        "max_short_shares": 0,
+        "price_limit_bps": 150,
+        "fee_bps": 0,
+        "margin_bps": null
+      },
+      "behavior": "no_filter"
+    },
+    "fee40": {
+      "rules": {
+        "allow_short": false,
+        "max_short_shares": 0,
+        "price_limit_bps": 150,
+        "fee_bps": 40,
+        "margin_bps": null
+      },
+      "behavior": "standard"
+    },
+    "fee40_passive": {
+      "rules": {
+        "allow_short": false,
+        "max_short_shares": 0,
+        "price_limit_bps": 150,
+        "fee_bps": 40,
+        "margin_bps": null
+      },
+      "behavior": "no_filter"
+    },
+    "limit75": {
+      "rules": {
+        "allow_short": false,
+        "max_short_shares": 0,
+        "price_limit_bps": 75,
+        "fee_bps": 20,
+        "margin_bps": null
+      },
+      "behavior": "standard"
+    },
+    "limit300": {
+      "rules": {
+        "allow_short": false,
+        "max_short_shares": 0,
+        "price_limit_bps": 300,
+        "fee_bps": 20,
+        "margin_bps": null
+      },
+      "behavior": "standard"
+    },
+    "short10": {
+      "rules": {
+        "allow_short": true,
+        "max_short_shares": 10,
+        "price_limit_bps": 150,
+        "fee_bps": 20,
+        "margin_bps": null
+      },
+      "behavior": "standard"
+    },
+    "short100": {
+      "rules": {
+        "allow_short": true,
+        "max_short_shares": 100,
+        "price_limit_bps": 150,
+        "fee_bps": 20,
+        "margin_bps": null
+      },
+      "behavior": "standard"
+    },
+    "contract": {
+      "rules": {
+        "allow_short": true,
+        "max_short_shares": 100,
+        "price_limit_bps": 150,
+        "fee_bps": 20,
+        "margin_bps": 2000
+      },
+      "behavior": "standard"
+    },
+    "margin10": {
+      "rules": {
+        "allow_short": true,
+        "max_short_shares": 100,
+        "price_limit_bps": 150,
+        "fee_bps": 20,
+        "margin_bps": 1000
+      },
+      "behavior": "standard"
+    },
+    "margin40": {
+      "rules": {
+        "allow_short": true,
+        "max_short_shares": 100,
+        "price_limit_bps": 150,
+        "fee_bps": 20,
+        "margin_bps": 4000
+      },
+      "behavior": "standard"
+    },
+    "stock_breakout": {
+      "rules": {
+        "allow_short": false,
+        "max_short_shares": 0,
+        "price_limit_bps": 150,
+        "fee_bps": 20,
+        "margin_bps": null
+      },
+      "behavior": "breakout"
+    },
+    "contract_breakout": {
+      "rules": {
+        "allow_short": true,
+        "max_short_shares": 100,
+        "price_limit_bps": 150,
+        "fee_bps": 20,
+        "margin_bps": 2000
+      },
+      "behavior": "breakout"
+    }
+  },
+  "training_rules": {
+    "base": {
+      "allow_short": false,
+      "max_short_shares": 0,
+      "price_limit_bps": 200,
+      "fee_bps": 0,
+      "margin_bps": null
+    },
+    "fee": {
+      "allow_short": false,
+      "max_short_shares": 0,
+      "price_limit_bps": 200,
+      "fee_bps": 40,
+      "margin_bps": null
+    },
+    "tight": {
+      "allow_short": false,
+      "max_short_shares": 0,
+      "price_limit_bps": 100,
+      "fee_bps": 0,
+      "margin_bps": null
+    }
+  },
+  "training_rotation": [
+    "base",
+    "fee",
+    "tight"
+  ],
+  "training_times": [
+    0,
+    59
+  ],
+  "bootstrap": {
+    "seed": 2026,
+    "draws": 5000,
+    "unit": "test_seed"
+  },
+  "contrasts": {
+    "fee_0_to_20": [
+      "stock",
+      "free"
+    ],
+    "fee_0_to_40": [
+      "fee40",
+      "free"
+    ],
+    "fee_settlement": [
+      "fee40_passive",
+      "free_passive"
+    ],
+    "fee_behavior": [
+      "fee40",
+      "fee40_passive"
+    ],
+    "limit_150_to_75": [
+      "limit75",
+      "stock"
+    ],
+    "limit_150_to_300": [
+      "limit300",
+      "stock"
+    ],
+    "short_0_to_10": [
+      "short10",
+      "stock"
+    ],
+    "short_0_to_100": [
+      "short100",
+      "stock"
+    ],
+    "margin_20_to_10": [
+      "margin10",
+      "contract"
+    ],
+    "margin_20_to_40": [
+      "margin40",
+      "contract"
+    ],
+    "new_stock_strategy": [
+      "stock_breakout",
+      "stock"
+    ],
+    "new_contract_strategy": [
+      "contract_breakout",
+      "contract"
+    ]
+  },
+  "save_runs": true,
+  "experiments": 420,
+  "cash_max_error_cents": 0,
+  "net_max_error": 0
+}

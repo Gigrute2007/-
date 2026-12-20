@@ -1,6 +1,6 @@
 # 从股票到类期货的多智能体仿真实验
 
-最新实验请看[跨规则对照图](example/study/study.png)与[逐种子差值](example/study/paired_scores.csv)。第 10 节给出多规则股票与简化合约实验的复现方法及行为样本说明。原有股票入口继续保留。
+最新的[规则与行为对照图](example/sensitivity/sensitivity.png)及[按种子配对的结果](example/sensitivity/effects.csv)见第 11 节。第 10 节说明多规则股票与简化合约实验的训练样本和测试方法。原有股票入口继续保留。
 
 想直接看结果，可打开[单次委托明细](example/orders.csv)和[四组对照图](example/comparison/comparison.png)。下文第 6 节给出命令行与网页端的运行方法，第 7 节用实际数据解释申报量、成交量和到期量的关系。
 
@@ -119,6 +119,7 @@ stock_abm/
 ├── main.py
 ├── experiments.py
 ├── study.py
+├── sensitivity.py
 ├── margin.py
 ├── representation.py
 ├── app.py
@@ -129,6 +130,7 @@ stock_abm/
 ├── tests/
 │   ├── test_experiments.py
 │   ├── test_study.py
+│   ├── test_sensitivity.py
 │   ├── test_market.py
 │   └── test_simulation.py
 └── example/
@@ -136,6 +138,7 @@ stock_abm/
     ├── orders.csv
     ├── comparison/    # 四组对照的三张汇总表和一张图
     ├── study/         # 跨规则实验汇总、配置、行为样本节选和配对图
+    ├── sensitivity/   # 单因素规则、行为对照与策略分组检验
     ├── market_states.csv
     ├── transitions.csv
     ├── experiment.json
@@ -227,6 +230,7 @@ python3.12 -m venv .venv
 | [test_simulation.py](tests/test_simulation.py) | 相同种子复现、改变种子后的决策差异、每步守恒、成交与末价核对、策略接收的期初观察、环境时点、零步与全持有、CSV 回读及 X/Y 对齐 |
 | [test_experiments.py](tests/test_experiments.py) | 委托跨价成交与到期、拒单、损坏日志、跨实验回读、零分母、冲击窗口、配对差值、复现及防止覆盖已有数据 |
 | [test_study.py](tests/test_study.py) | 手续费预留与拆单、跨期盈亏、保证金拒单与减仓、时间泄露、比例变换、训练预算和目标种子隔离 |
+| [test_sensitivity.py](tests/test_sensitivity.py) | 单因素配对、零费率等价、随机流、突破策略、成交率分母、混淆矩阵、重采样和完整实验 |
 
 随附示例使用默认规则、10 名投资者和种子 42，共运行 100 步。
 
@@ -376,3 +380,40 @@ print(X.shape, y.shape)  # (8640, 21) (8640, 4)
 ![多规则股票样本和单规则样本的同种子对照](example/study/study.png)
 
 这次对照只研究模拟主体的单步申报方向。条件频率表没有使用完整规则向量，也没有训练神经网络。市场之间仍共享相同的策略生成程序。结果不能证明模型已学到真实市场机制，不能据此断言跨市场迁移普遍有效。
+
+## 11. 单因素规则实验与未见策略检验
+
+在项目目录运行 [sensitivity.py](sensitivity.py)。沿用第 6 节的 Python 环境，结果必须写入新目录。下面的命令复现 420 次测试仿真。快速检查时可加 `--seeds 2`，这时不宜据此解释统计区间。
+
+```powershell
+.\.venv\Scripts\python.exe sensitivity.py --first-seed 200 --seeds 30 --output results/sensitivity_replay --save-runs
+```
+
+省略 `--save-runs` 会保留分析结果，不保存每次仿真的原始四张表和配置。安装 Matplotlib 后会生成 `sensitivity.png`，也可用 `--no-plots` 跳过。可单独运行 `python -m unittest discover -s tests -p test_sensitivity.py -v` 检查本节实验。
+
+### 实验如何配对
+
+程序复建第 10 节的两张条件频率表，各用 8,640 条股票训练样本，测试期间保持冻结。测试使用 200 至 229 号种子。每个种子跑 14 种场景，每场 12 人、100 步，使用相同的初始权益和入簿序列。各主体有独立随机流，市场路径分化后，行为反馈仍会改变后续决策。
+
+| 检验 | 对照设置 | 单独改变的条件 |
+|---|---|---|
+| 手续费 | 股票、单步限幅 150 基点、禁止做空 | 单边费率取 0、20、40 基点。在 0 和 40 基点下另设关闭费率过滤的场景，合计 5 组 |
+| 单步限幅 | 股票、单边费率 20 基点、禁止做空 | 从 150 基点改为 75 或 300 基点 |
+| 净空头上限 | 股票、费率 20 基点、限幅 150 基点 | 每人净空头上限从 0 改为 10 或 100 股 |
+| 保证金率 | 类期货、费率 20 基点、限幅 150 基点、净空头最多 100 份 | 从 20% 改为 10% 或 40% |
+| 未见策略 | 分别固定股票与类期货的基准参数 | 将 3 名追涨者替换为突破型投资者。最新已知价严格高于或低于此前 4 个价格的区间才跟随交易，其余时点持有 |
+
+### 主要观察
+
+![手续费分解和未见策略测试](example/sensitivity/sensitivity.png)
+
+**预设行为解释了大部分成交量变化。** 单边费用从 0 到 40 基点后，每次 100 步的股票成交量平均减少 157.50 股。先关闭成本敏感主体的过滤器，单纯扣费与验资对应 −11.17 股。再在 40 基点下打开过滤器，对应 −146.33 股。零费率下两种开关的全部动作和状态相同。分解依赖这里指定的切换顺序，包含后续市场反馈。它不能用来估算真实投资者的费用敏感性。
+
+**总体表现可能掩盖个体差异。** 换入突破型投资者后，多规则条件频率表在类期货上的整体准确率由 51.54% 变为 48.54%，Brier 分数从 0.5907 增至 0.6458。仅看新增的突破型主体，方向准确率为 60.17%，始终预测持有也有 60.67%。模型相对持有基准的差为 −0.50 个百分点，按种子重采样的区间约为 −4.50 至 +4.00 个百分点，目前看不出稳定优势。
+
+### 文件和指标
+
+- [design.json](example/sensitivity/design.json) 记录参数、训练和评分时点、差值方向与抽样设置。[scenario_summary.csv](example/sensitivity/scenario_summary.csv) 为各场景均值，运行时另生成逐种子的 `runs.csv`。成交量只统计一次。股票单位为股，类期货为合约份数，不直接比较两者的数量水平。
+- [strategy_summary.csv](example/sensitivity/strategy_summary.csv) 和 `strategy_by_seed.csv` 统计整场交易。参与率为申报次数除以决策次数，拒单率为拒单数除以申报数，成交率按成交数量除以受理申报数量计算。分母为零时留空。峰值杠杆取每次实验所有期末账户中最大的名义头寸绝对值与盯市后现金之比，再对种子取均值。
+- [performance_summary.csv](example/sensitivity/performance_summary.csv) 和 `confusion_by_seed.csv` 仅按最后 20 步的买、持有、卖意图评分，包含遭拒的申报。混淆矩阵按实际方向分行、预测方向分列。策略标签只用于分组统计。准确率以 % 计，`vs_hold_pp` 为模型减始终持有的百分点差值，`accuracy_gain_pp` 为多规则减单规则的百分点差值。
+- [paired.csv](example/sensitivity/paired.csv) 是每个种子的处理组减对照组。[effects.csv](example/sensitivity/effects.csv) 给出均值、四分位数、正负方向次数及均值的 95% 百分位重采样区间。每次重采样完整的种子差值，共 5,000 次。区间描述测试种子的波动，未涵盖重新训练或多重比较的影响。只有 1 个有效种子时不报告区间。

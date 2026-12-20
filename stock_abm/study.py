@@ -70,6 +70,23 @@ def _context(data: pd.DataFrame) -> np.ndarray:
     return (9 * data.x_previous_side + 3 * np.sign(data.x_return) + np.sign(data.x_mean_gap)).to_numpy()
 
 
+class DirectionTable:
+    """只根据训练集估计三类行为概率。在新场景中保持概率表固定。"""
+
+    def __init__(self, train: pd.DataFrame) -> None:
+        if train.empty or not train.split.eq("train").all() or not set(train.scenario).issubset(SOURCE):
+            raise ValueError("条件频率表只接受股票训练集")
+        counts = _direction_counts(train)
+        self.history = counts / counts.sum()
+        self.conditioned = {}
+        for key, part in train.groupby(_context(train)):
+            count = _direction_counts(part)
+            self.conditioned[key] = count / count.sum()
+
+    def predict(self, data: pd.DataFrame) -> np.ndarray:
+        return np.array([self.conditioned.get(key, self.history) for key in _context(data)])
+
+
 def evaluate(samples: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
     """按目标种子分别评分。测试时只读既有历史，不滚动生成新状态。"""
     test = samples.loc[samples.split == "test"]
@@ -81,18 +98,13 @@ def evaluate(samples: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
         if (train.empty or not train.split.eq("train").all() or not set(train.scenario).issubset(SOURCE)
                 or set(train.seed) & set(test.seed) or train.time.max() >= test.time.min()):
             raise ValueError("训练与测试存在种子、规则或时间污染")
-        counts = _direction_counts(train)
-        history = counts / counts.sum()
-        conditioned = {}
-        for key, part in train.groupby(_context(train)):
-            count = _direction_counts(part)
-            conditioned[key] = count / count.sum()
+        model = DirectionTable(train)
         for (scenario, seed), group in test.groupby(["scenario", "seed"]):
             y = group.y_side.to_numpy(dtype=int) + 1
             distributions = {
-                "frequency": np.tile(history, (len(group), 1)),
+                "frequency": np.tile(model.history, (len(group), 1)),
                 "repeat_side": np.eye(3)[group.x_previous_side.to_numpy(dtype=int) + 1],
-                "conditional_count": np.array([conditioned.get(key, history) for key in _context(group)]),
+                "conditional_count": model.predict(group),
             }
             for method, prob in distributions.items():
                 # 多分类 Brier 分数取三个类别误差平方和的样本平均，越小越好。
