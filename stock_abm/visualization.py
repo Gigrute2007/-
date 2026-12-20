@@ -24,6 +24,10 @@ EVENT_LABELS = {
     "asset_transfer": "Share transfer",
     "cash_transfer": "Cash transfer",
     "price_update": "Price update",
+    "fee_transfer": "Fee transfer",
+    "position_transfer": "Position transfer",
+    "variation_margin": "Mark-to-market",
+    "margin_reduction": "Margin reduction",
 }
 AGENT_COLORS = (
     "#24658a", "#d15a35", "#31865a", "#7352a2", "#b78414",
@@ -146,6 +150,56 @@ def plot_results(events: pd.DataFrame, states: pd.DataFrame, output_dir: Path) -
     _market_chart(events, states, market_path)
     _portfolio_chart(states, portfolio_path)
     return [market_path, portfolio_path]
+
+
+def plot_study(pairs: pd.DataFrame, output_dir: Path) -> Path:
+    """把两组对照按种子配对。两张图都让正数代表多规则样本有利。"""
+    fonts = {item.name for item in font_manager.fontManager.ttflist}
+    font = next((f for f in ("Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC", "SimHei")
+                 if f in fonts), None)
+    scenarios = ("seen", "unseen", "short_stock", "contract")
+    labels = (["原规则股票", "未见参数股票", "可做空股票", "类期货合约"] if font else
+              ["Seen stock", "Unseen stock", "Shortable stock", "Contract"])
+    n = pairs.seed.nunique()
+    with rc_context({"font.family": font or "DejaVu Sans", "axes.unicode_minus": False}):
+        fig = Figure(figsize=(12, 5.6), facecolor="white")
+        canvas = FigureCanvasAgg(fig)
+        axes = fig.subplots(1, 2, sharey=True)
+        fig.subplots_adjust(left=.15, right=.89, top=.72, bottom=.22, wspace=.39)
+        fig.text(.045, .88, "多规则股票样本能改善行为预测吗？" if font else "Do multiple stock regimes help?",
+                 color="#162f46", fontsize=19, weight="bold")
+        subtitle = (f"条件频率模型    /    {n} 个独立测试种子    /    每个点代表同一种子下的两组差值，菱形为均值"
+                    if font else f"Conditional frequencies    /    {n} test seeds    /    Dots are paired differences, diamonds are means")
+        fig.text(.045, .80, subtitle, color="#485f73", fontsize=11)
+        for number, (axis, name, title, en) in enumerate([
+                (axes[0], "accuracy_delta_pp", "方向准确率提高值（百分点）", "Accuracy gain (pp)"),
+                (axes[1], "brier_delta", "概率误差减少值（Brier 分数）", "Brier score reduction")]):
+            axis.set_title(title if font else en, loc="left", pad=12, color="#162f46", weight="bold")
+            axis.axvline(0, color="#758da0", linestyle="--", linewidth=1)
+            for row, scenario in enumerate(scenarios):
+                values = pairs.loc[pairs.scenario == scenario, name] * (-1 if number else 1)
+                y = 3 - row
+                # 纵向错开重叠的种子，不改变实际测量值。
+                axis.scatter(values, [y + ((j % 7) - 3) * .058 for j in range(len(values))],
+                             c=["#167769" if v >= 0 else "#b15231" for v in values],
+                             alpha=.44, s=24, edgecolors="none")
+                mean = values.mean()
+                axis.scatter(mean, y, marker="D", color="#102f4a", edgecolors="white", s=90, zorder=3)
+                axis.text(1.025, y, f"{mean:+.4f}" if number else f"{mean:+.2f}",
+                          transform=axis.get_yaxis_transform(), va="center", color="#102f4a", weight="bold")
+            axis.set_yticks([3, 2, 1, 0], labels)
+            axis.set_ylim(-.5, 3.5)
+            axis.tick_params(length=0, pad=8, colors="#485f73")
+            axis.spines[:].set_visible(False)
+            axis.grid(axis="x", color="#e3eaf0")
+            axis.xaxis.set_major_locator(MaxNLocator(nbins=5))
+            axis.set_axisbelow(True)
+        note = ("虚线右侧代表多规则组表现更好。左图用多规则减单规则，右图用单规则减多规则。结果仅来自仿真。"
+                if font else "Positive values favor multiple regimes. Accuracy uses multi minus single. Brier uses single minus multi. Simulation only.")
+        fig.text(.045, .055, note, color="#485f73", fontsize=10)
+        path = Path(output_dir) / "study.png"
+        canvas.print_figure(path, dpi=145)
+        return path
 
 
 def plot_comparison(paired: pd.DataFrame, output_dir: Path, *, start: int, end: int,

@@ -29,3 +29,4 @@ class Order:
     limit_cents: int
     quantity: int
     remaining: int
+    filled_amount_cents: int = 0

@@ -14,6 +14,8 @@ class MarketRules:
     allow_short: bool = False
     max_short_shares: int = 0
     price_limit_bps: int | None = None
+    fee_bps: int = 0
+    margin_bps: int | None = None  # 空值为现货。非空值启用研究用的类期货结算。
 
     def __post_init__(self) -> None:
         if type(self.allow_short) is not bool:
@@ -26,6 +28,21 @@ class MarketRules:
             type(self.price_limit_bps) is not int or self.price_limit_bps < 0
         ):
             raise ValueError("price_limit_bps 必须为 None 或非负整数")
+        if type(self.fee_bps) is not int or not 0 <= self.fee_bps <= 10_000:
+            raise ValueError("手续费率须为 0 至 10000 之间的整数基点")
+        if self.margin_bps is not None:
+            if type(self.margin_bps) is not int or not 1 <= self.margin_bps <= 10_000:
+                raise ValueError("保证金比例须为 1 至 10000 之间的整数基点")
+            if not self.allow_short or self.price_limit_bps is None or self.price_limit_bps >= self.margin_bps:
+                raise ValueError("类期货须允许做空，且每步限幅必须小于保证金比例")
+
+    def fee(self, notional_cents: int) -> int:
+        """每一侧按整单累计成交金额向上取整到分。拆分成交只扣新增部分。"""
+        return (notional_cents * self.fee_bps + 9_999) // 10_000
+
+    def buy_capacity(self, cash_cents: int, limit_cents: int) -> int:
+        """可支付买入限价和整单手续费的最大现货股数。"""
+        return cash_cents * 10_000 // (limit_cents * (10_000 + self.fee_bps))
 
     @property
     def min_shares(self) -> int:
@@ -71,6 +88,8 @@ class Config:
     def __post_init__(self) -> None:
         if not isinstance(self.rules, MarketRules):
             raise ValueError("rules 必须是 MarketRules 实例")
+        if self.rules.margin_bps is not None and self.initial_shares != 0:
+            raise ValueError("类期货须从零净合约开始，设置 initial_shares=0")
         if self.arrival_mode not in ("fixed", "random"):
             raise ValueError("arrival_mode 必须为 fixed 或 random")
         if not isinstance(self.asset_id, str) or not self.asset_id.strip():

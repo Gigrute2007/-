@@ -30,7 +30,7 @@ ORDER_COLUMNS = (
     "attempt_rank", "limit_cents", "submitted_quantity", "accepted", "status",
     "filled_quantity", "expired_quantity", "filled_amount_cents", "fill_count",
     "reject_reason", "order_event_id", "first_trade_event_id", "last_trade_event_id",
-    "expiry_event_id",
+    "expiry_event_id", "fee_cents",
 )
 
 
@@ -105,6 +105,7 @@ def build_tables(
         "env_signal", *(f"next_{field}" for field in state_fields),
         "rule_allow_short", "rule_max_short_shares", "rule_price_limit_bps",
         "arrival_mode", *(f"arrival_rank_a{agent_id}" for agent_id in agent_ids),
+        "rule_fee_bps", "rule_margin_bps",
     ]
     rows: list[dict[str, Any]] = []
     for index, (step_actions, environment) in enumerate(zip(actions, environments)):
@@ -123,6 +124,8 @@ def build_tables(
             "last_event_id": event_ids[-1] if event_ids else None,
             "event_count": len(event_ids),
             "rule_allow_short": int(rules.allow_short),
+            "rule_fee_bps": rules.fee_bps,
+            "rule_margin_bps": np.nan if rules.margin_bps is None else rules.margin_bps,
             "rule_max_short_shares": rules.max_short_shares,
             # 空值表示不限价；零是只准按期初价申报的有效规则。实际限值保留整数。
             "rule_price_limit_bps": np.nan if rules.price_limit_bps is None else rules.price_limit_bps,
@@ -160,7 +163,7 @@ def build_order_table(events: pd.DataFrame) -> pd.DataFrame:
 
     for event in events.sort_values(["experiment_id", "event_id"]).itertuples(index=False):
         kind = event.event_type
-        if kind not in submission_types and kind not in ("trade", "order_expired"):
+        if kind not in submission_types and kind not in ("trade", "order_expired", "fee_transfer"):
             continue
         params = json.loads(event.parameters) if isinstance(event.parameters, str) else event.parameters
         experiment_id = event.experiment_id
@@ -182,7 +185,19 @@ def build_order_table(events: pd.DataFrame) -> pd.DataFrame:
                 "fill_count": 0, "reject_reason": params.get("reason"),
                 "order_event_id": int(event.event_id), "first_trade_event_id": None,
                 "last_trade_event_id": None, "expiry_event_id": None,
+                "fee_cents": 0,
             }
+            continue
+
+        if kind == "fee_transfer":
+            key = (experiment_id, params["order_id"])
+            order = orders.get(key)
+            if (order is None or order["agent_id"] != event.agent_id or order["side"] != event.action
+                    or order["timestamp"] != event.timestamp or order["asset_id"] != event.asset_id
+                    or pd.isna(event.related_event_id) or order["last_trade_event_id"] != event.related_event_id
+                    or type(params["amount_cents"]) is not int or params["amount_cents"] <= 0):
+                raise ValueError(f"手续费无法与成交对应 {key}")
+            order["fee_cents"] += params["amount_cents"]
             continue
 
         if kind == "trade":

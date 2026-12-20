@@ -63,6 +63,8 @@ def run_comparison(
     window_steps: int, output_dir: Path,
 ) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
     """以同一批种子运行固定/随机入簿 × 无/有冲击的四种条件。"""
+    if config.rules.margin_bps is not None:
+        raise ValueError("仓位冲击实验仅适用于股票。类期货请使用 study.py")
     if not seeds or any(type(seed) is not int or seed < 0 for seed in seeds) or len(set(seeds)) != len(seeds):
         raise ValueError("seeds 必须包含互不重复的非负整数")
     if (type(shock_start) is not int or type(window_steps) is not int
@@ -150,11 +152,12 @@ def main() -> None:
     parser.add_argument("--allow-short", action="store_true")
     parser.add_argument("--max-short-shares", type=int, default=0)
     parser.add_argument("--price-limit-bps", type=int)
+    parser.add_argument("--fee-bps", type=int, default=0)
     parser.add_argument("--output", type=Path, default=Path("results/comparison"))
     parser.add_argument("--no-plots", action="store_true", help="仅导出数据，跳过对照图")
     args = parser.parse_args()
     try:
-        rules = MarketRules(args.allow_short, args.max_short_shares, args.price_limit_bps)
+        rules = MarketRules(args.allow_short, args.max_short_shares, args.price_limit_bps, args.fee_bps)
         config = Config(steps=args.steps, num_agents=args.agents, rules=rules)
         summary, paired, _ = run_comparison(
             config, list(range(args.seed_start, args.seed_start + args.seeds)),

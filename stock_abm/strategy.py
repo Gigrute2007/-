@@ -20,6 +20,8 @@ class DecisionView:
     time: int
     environment: Environment
     rules: MarketRules = MarketRules()
+    previous_price_cents: int | None = None
+    recent_prices: tuple[int, ...] = ()
 
 
 class Strategy(Protocol):
@@ -54,7 +56,9 @@ class RuleStrategy:
         target_percent = min(100, base_percent + view.environment.signal)
         if not view.rules.allow_short:
             target_percent = max(0, target_percent)
-        wealth = view.cash_cents + view.shares * view.price_cents
+        wealth = view.cash_cents
+        if view.rules.margin_bps is None:
+            wealth += view.shares * view.price_cents
         # 负信号抵消基础仓位后可形成空头。净值非正时以零持仓为目标。
         target_shares = max(0, wealth) * target_percent // (100 * view.price_cents)
         target_shares = max(view.rules.min_shares, target_shares)
@@ -67,7 +71,9 @@ class RuleStrategy:
             limit = view.price_cents + tick_allowance
             if bounds is not None:
                 limit = min(limit, bounds[1])
-            quantity = min(gap, 8, view.cash_cents // limit)
+            quantity = min(gap, 8)
+            if view.rules.margin_bps is None:
+                quantity = min(quantity, view.rules.buy_capacity(view.cash_cents, limit))
             if quantity > 0:
                 return Action(Side.BUY, limit, quantity)
         elif gap < 0:
@@ -76,3 +82,47 @@ class RuleStrategy:
                 limit = max(limit, bounds[0])
             return Action(Side.SELL, limit, min(-gap, 8))
         return Action(Side.HOLD)
+
+
+def _directional_order(view: DecisionView, rng: np.random.Generator, signal: int) -> Action:
+    """有方向时以接近市价的主动报价申报。静止时保留少量随机交易。"""
+    if signal == 0:
+        return RandomStrategy().decide(view, rng)
+    side = Side.BUY if signal > 0 else Side.SELL
+    price = view.price_cents
+    limit = max(1, price + int(side) * max(1, price // 100))
+    bounds = view.rules.price_bounds(price)
+    if bounds is not None:
+        limit = min(bounds[1], max(bounds[0], limit))
+    return Action(side, limit, int(rng.integers(1, 9)))
+
+
+class MomentumStrategy:
+    """跟随上一步涨跌。"""
+
+    def decide(self, view: DecisionView, rng: np.random.Generator) -> Action:
+        previous = view.previous_price_cents or view.price_cents
+        return _directional_order(view, rng, view.price_cents - previous)
+
+
+class MeanReversionStrategy:
+    """向最近最多五个已知价格的均值反向调仓。"""
+
+    def decide(self, view: DecisionView, rng: np.random.Generator) -> Action:
+        gap = sum(view.recent_prices) - len(view.recent_prices) * view.price_cents
+        return _directional_order(view, rng, gap)
+
+
+class CostSensitiveStrategy:
+    """每步先抽取报价和可接受的单边费率，再决定是否发送委托。"""
+
+    def decide(self, view: DecisionView, rng: np.random.Generator) -> Action:
+        action = RandomStrategy().decide(view, rng)
+        willingness_bps = int(rng.integers(1, 61))
+        return action if willingness_bps > view.rules.fee_bps else Action(Side.HOLD)
+
+
+def heterogeneous_strategy(agent_id: int) -> Strategy:
+    """每四人一组，避免把某类策略全部固定在一端。"""
+    kinds = (RandomStrategy, MomentumStrategy, MeanReversionStrategy, CostSensitiveStrategy)
+    return kinds[(agent_id - 1) % len(kinds)]()

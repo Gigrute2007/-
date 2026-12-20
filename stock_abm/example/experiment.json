@@ -11,7 +11,9 @@
     "rules": {
       "allow_short": false,
       "max_short_shares": 0,
-      "price_limit_bps": null
+      "price_limit_bps": null,
+      "fee_bps": 0,
+      "margin_bps": null
     },
     "arrival_mode": "fixed"
   },

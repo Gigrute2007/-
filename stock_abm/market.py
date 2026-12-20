@@ -30,12 +30,17 @@ def _log_value(value: object) -> object:
 
 
 class Market:
+    uses_margin = False
+
     def __init__(
         self, agents: list[Agent], stock: Stock, logger: EventLog, rules: MarketRules = MarketRules(),
     ) -> None:
         if not isinstance(rules, MarketRules):
             raise ValueError("rules 必须是 MarketRules 实例")
         self.rules = rules
+        if (rules.margin_bps is not None) != self.uses_margin:
+            raise ValueError("结算方式不匹配，请为保证金实验使用 MarginMarket")
+        self.fee_account_cents = 0
         if not agents or any(not _integer(a.agent_id) for a in agents):
             raise ValueError("应至少有一名投资者，并为每名投资者指定整数编号")
         self.agents = {a.agent_id: a for a in sorted(agents, key=lambda a: a.agent_id)}
@@ -73,9 +78,11 @@ class Market:
         state = {
             "time": self.time, "price_cents": self.stock.price_cents,
             "volume": self.volume, "trade_count": self.trade_count,
-            "total_cash_cents": sum(a.cash_cents for a in self.agents.values()),
+            "total_cash_cents": sum(a.cash_cents for a in self.agents.values()) + self.fee_account_cents,
             "total_shares": sum(a.shares for a in self.agents.values()),
         }
+        if self.rules.fee_bps:
+            state["fee_account_cents"] = self.fee_account_cents
         for agent in self.agents.values():
             state[f"a{agent.agent_id}_cash_cents"] = agent.cash_cents
             state[f"a{agent.agent_id}_shares"] = agent.shares
@@ -133,7 +140,11 @@ class Market:
                     {"status": "open", "remaining": unfilled},
                     {"status": "expired", "remaining": 0}, submission_id,
                 )
+        self._end_step()
         self._check_invariants()
+
+    def _end_step(self) -> None:
+        """现货已逐笔交收。类期货子类在这里按期末价统一结算。"""
 
     def _submit(self, agent: Agent, action: Action) -> tuple[Order, int] | None:
         if (action.side is Side.HOLD and _integer(action.quantity) and _integer(action.limit_cents)
@@ -179,11 +190,15 @@ class Market:
         bounds = self.rules.price_bounds(self.stock.price_cents)
         if bounds is not None and not bounds[0] <= int(action.limit_cents) <= bounds[1]:
             return "price_out_of_limit"
-        if action.side == Side.BUY and int(action.limit_cents) * int(action.quantity) > agent.cash_cents:
-            return "insufficient_cash"
         # 验的是整单全部成交后的净持仓；部分成交只会使用其中一部分卖出额度。
         if action.side == Side.SELL and agent.shares - int(action.quantity) < self.rules.min_shares:
             return "short_limit_exceeded" if self.rules.allow_short else "insufficient_shares"
+        return self._funding_rejection(agent, action)
+
+    def _funding_rejection(self, agent: Agent, action: Action) -> str | None:
+        if action.side == Side.BUY:
+            if int(action.quantity) > self.rules.buy_capacity(agent.cash_cents, int(action.limit_cents)):
+                return "insufficient_cash"
         return None
 
     def _settle(self, bid: Order, ask: Order, price_cents: int, incoming: Order) -> None:
@@ -210,7 +225,30 @@ class Market:
              "volume": self.volume, "trade_count": self.trade_count},
         )
 
-        # 以下事件解释这笔成交的账本变动。它们不再次增加成交量或成交笔数。
+        self._book_fill(buyer, seller, quantity, amount, trade_id)
+        for order in (bid, ask):
+            previous_fee = self.rules.fee(order.filled_amount_cents)
+            order.filled_amount_cents += amount
+            fee = self.rules.fee(order.filled_amount_cents) - previous_fee
+            if fee:
+                payer = self.agents[order.agent_id]
+                before = {"cash_cents": payer.cash_cents, "fee_account_cents": self.fee_account_cents}
+                payer.cash_cents -= fee
+                self.fee_account_cents += fee
+                self._record("fee_transfer", payer.agent_id, order.side.name.lower(),
+                             {"order_id": order.order_id, "amount_cents": fee},
+                             before, {"cash_cents": payer.cash_cents, "fee_account_cents": self.fee_account_cents},
+                             trade_id)
+        if price_cents != self.stock.price_cents:
+            old_price = self.stock.price_cents
+            self.stock.price_cents = price_cents
+            self._record(
+                "price_update", None, incoming.side.name.lower(), {"price_cents": price_cents},
+                {"price_cents": old_price}, {"price_cents": price_cents}, trade_id,
+            )
+
+    def _book_fill(self, buyer: Agent, seller: Agent, quantity: int, amount: int, trade_id: int) -> None:
+        """以下事件解释同一笔成交，不再次增加成交量或成交笔数。"""
         before_cash = {"buyer_cash_cents": buyer.cash_cents, "seller_cash_cents": seller.cash_cents}
         buyer.cash_cents -= amount
         seller.cash_cents += amount
@@ -228,13 +266,6 @@ class Market:
             {"from_agent_id": seller.agent_id, "to_agent_id": buyer.agent_id, "quantity": quantity},
             before_shares, {"buyer_shares": buyer.shares, "seller_shares": seller.shares}, trade_id,
         )
-        if price_cents != self.stock.price_cents:
-            old_price = self.stock.price_cents
-            self.stock.price_cents = price_cents
-            self._record(
-                "price_update", None, incoming.side.name.lower(), {"price_cents": price_cents},
-                {"price_cents": old_price}, {"price_cents": price_cents}, trade_id,
-            )
 
     def _record(
         self, event_type: str, agent_id: int | None, action: str, parameters: dict[str, object],
@@ -252,7 +283,7 @@ class Market:
             raise RuntimeError("交易规则失效：有账户的现金为负")
         if any(a.shares < self.rules.min_shares for a in agents):
             raise RuntimeError("交易规则失效：有账户的净持仓低于市场允许的下限")
-        if sum(a.cash_cents for a in agents) != self.initial_cash_cents:
+        if self.fee_account_cents < 0 or sum(a.cash_cents for a in agents) + self.fee_account_cents != self.initial_cash_cents:
             raise RuntimeError("交易规则失效：现金总量发生变化")
         if sum(a.shares for a in agents) != self.stock.total_shares:
             raise RuntimeError("交易规则失效：股票净持仓总量发生变化")

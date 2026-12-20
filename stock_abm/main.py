@@ -7,6 +7,7 @@ from pathlib import Path
 from config import Config, MarketRules
 from dataset import export_experiment_metadata, export_tables, tables_from_result
 from simulation import default_strategy, run_simulation, shock_environment
+from strategy import heterogeneous_strategy
 
 
 def main() -> None:
@@ -18,6 +19,8 @@ def main() -> None:
     parser.add_argument("--arrival-mode", choices=("fixed", "random"), default=defaults.arrival_mode,
                         help="固定按编号入簿，或每步重新随机排列")
     parser.add_argument("--signal", type=int, default=0, help="外部信号（百分点）")
+    parser.add_argument("--fee-bps", type=int, default=0, help="买卖双方各自按整单累计成交额缴纳的手续费基点")
+    parser.add_argument("--heterogeneous", action="store_true", help="使用随机、追涨、均值回归与成本敏感策略")
     parser.add_argument("--shock-start", type=int, default=0, help="从此决策时点起施加信号")
     parser.add_argument("--allow-short", action="store_true", default=defaults.rules.allow_short,
                         help="允许卖空，须同时用 --max-short-shares 指定正整数上限")
@@ -31,12 +34,13 @@ def main() -> None:
     args = parser.parse_args()
     try:
         rules = MarketRules(allow_short=args.allow_short, max_short_shares=args.max_short_shares,
-                            price_limit_bps=args.price_limit_bps)
+                            price_limit_bps=args.price_limit_bps, fee_bps=args.fee_bps)
         config = Config(steps=args.steps, seed=args.seed, num_agents=args.agents, rules=rules,
                         arrival_mode=args.arrival_mode)
         if args.shock_start > config.steps or (args.signal and args.shock_start == config.steps):
             raise ValueError("冲击须在最后一次决策时点或之前开始")
-        result = run_simulation(config, args.experiment_id,
+        strategy_factory = heterogeneous_strategy if args.heterogeneous else default_strategy
+        result = run_simulation(config, args.experiment_id, strategy_factory=strategy_factory,
                                 environment_at=shock_environment(args.shock_start, args.signal))
     except ValueError as error:
         parser.error(str(error))
@@ -52,7 +56,7 @@ def main() -> None:
     # 在 CSV 旁保存复现实验所用的参数、软件版本和决策规则。
     export_experiment_metadata(
         args.output, config, result.experiment_id,
-        {str(i): type(default_strategy(i)).__name__ for i in range(1, config.num_agents + 1)},
+        {str(i): type(strategy_factory(i)).__name__ for i in range(1, config.num_agents + 1)},
         {"signal": args.signal, "shock_start": args.shock_start},
     )
     cash_error = (states["total_cash_cents"] - states.at[0, "total_cash_cents"]).abs().max()
@@ -61,6 +65,8 @@ def main() -> None:
     print(f"产生 {len(events)} 条事件，成交 {states['trade_count'].sum()} 笔，"
           f"累计成交量 {states['volume'].sum()} 股，期末价 {states['price_cents'].iloc[-1]} 分")
     print(f"各步现金总量最大偏差 {cash_error} 分，持股总量最大偏差 {share_error} 股")
+    if args.fee_bps:
+        print(f"累计手续费 {states['fee_account_cents'].iloc[-1]} 分，已计入市场现金总额")
     print(f"文件已保存至 {args.output.resolve()}")
 
 

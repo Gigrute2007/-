@@ -1,0 +1,103 @@
+{
+  "steps": 100,
+  "first_seed": 42,
+  "source_seeds": 12,
+  "test_seeds": 30,
+  "test_first_seed": 100,
+  "rules": {
+    "base": {
+      "allow_short": false,
+      "max_short_shares": 0,
+      "price_limit_bps": 200,
+      "fee_bps": 0,
+      "margin_bps": null
+    },
+    "fee": {
+      "allow_short": false,
+      "max_short_shares": 0,
+      "price_limit_bps": 200,
+      "fee_bps": 40,
+      "margin_bps": null
+    },
+    "tight": {
+      "allow_short": false,
+      "max_short_shares": 0,
+      "price_limit_bps": 100,
+      "fee_bps": 0,
+      "margin_bps": null
+    },
+    "seen": {
+      "allow_short": false,
+      "max_short_shares": 0,
+      "price_limit_bps": 200,
+      "fee_bps": 0,
+      "margin_bps": null
+    },
+    "unseen": {
+      "allow_short": false,
+      "max_short_shares": 0,
+      "price_limit_bps": 150,
+      "fee_bps": 20,
+      "margin_bps": null
+    },
+    "short_stock": {
+      "allow_short": true,
+      "max_short_shares": 100,
+      "price_limit_bps": 150,
+      "fee_bps": 20,
+      "margin_bps": null
+    },
+    "contract": {
+      "allow_short": true,
+      "max_short_shares": 100,
+      "price_limit_bps": 150,
+      "fee_bps": 20,
+      "margin_bps": 2000
+    }
+  },
+  "features": [
+    "x_return",
+    "x_mean_gap",
+    "x_volume",
+    "x_imbalance",
+    "x_has_depth",
+    "x_spread",
+    "x_two_sided",
+    "x_previous_side",
+    "x_position",
+    "x_cash",
+    "x_free_cash",
+    "x_signal",
+    "x_has_limit",
+    "x_limit",
+    "x_upper_gap",
+    "x_lower_gap",
+    "x_fee",
+    "x_short_allowed",
+    "x_short_cap",
+    "x_margin",
+    "x_is_contract"
+  ],
+  "targets": [
+    "y_side",
+    "y_aggressiveness",
+    "y_size",
+    "y_has_order"
+  ],
+  "rows": 187200,
+  "split_counts": {
+    "warmup": 115200,
+    "test": 28800,
+    "train": 25920,
+    "validation": 8640,
+    "source_check": 8640
+  },
+  "train_single": 8640,
+  "train_multi": 8640,
+  "multi_rotation": [
+    "base",
+    "fee",
+    "tight"
+  ],
+  "sample_unit": "agent_decision"
+}

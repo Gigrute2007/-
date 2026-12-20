@@ -21,7 +21,8 @@ except ImportError:  # pragma: no cover - streamlit 默认自带 altair
 
 from config import ArrivalMode, Config, MarketRules
 from dataset import account_ids, build_order_table, tables_from_result
-from simulation import run_simulation, shock_environment
+from simulation import default_strategy, run_simulation, shock_environment
+from strategy import heterogeneous_strategy
 
 
 EVENT_JSON_COLUMNS = ("parameters", "pre_state", "post_state")
@@ -139,6 +140,7 @@ def execute_simulation(
     arrival_mode: ArrivalMode = "fixed",
     rules: MarketRules = MarketRules(),
     shock_start: int = 0,
+    heterogeneous: bool = False,
 ) -> dict[str, Any]:
     """调用 stock_abm 核心接口运行仿真并生成数据表。"""
     config = Config(
@@ -156,6 +158,7 @@ def execute_simulation(
     result = run_simulation(
         config,
         experiment_id=experiment_id,
+        strategy_factory=heterogeneous_strategy if heterogeneous else default_strategy,
         environment_at=shock_environment(shock_start, signal_int),
     )
     events, states, transitions = tables_from_result(result)
@@ -179,6 +182,8 @@ def execute_simulation(
             "arrival_mode": arrival_mode,
             "short_limit": -rules.min_shares,
             "price_limit_bps": rules.price_limit_bps,
+            "fee_bps": rules.fee_bps,
+            "heterogeneous": heterogeneous,
             "initial_cash_cents": int(initial_cash_cents),
             "initial_shares": int(initial_shares),
             "initial_price_cents": int(initial_price_cents),
@@ -500,19 +505,22 @@ def main() -> None:
             value=42,
             step=1,
         )
+        heterogeneous = st.checkbox("使用四类异质策略", help="随机、追涨、均值回归和成本敏感策略不使用仓位信号。")
         signal_val = st.slider(
             "外部信号 (signal，单位：百分点)",
             min_value=-100,
             max_value=100,
             value=0,
             step=1,
+            disabled=heterogeneous,
         )
         shock_start = st.number_input("冲击开始时点", min_value=0, max_value=steps - 1,
-                                     value=0, step=1)
+                                     value=0, step=1, disabled=heterogeneous)
         arrival_mode = st.selectbox("委托入簿顺序", ("fixed", "random"),
                                    format_func=lambda mode: "按主体编号" if mode == "fixed" else "每步随机排列")
 
         with st.expander("市场交易规则", expanded=False):
+            fee_bps = st.number_input("单边手续费（基点）", min_value=0, max_value=10000, value=0, step=1)
             allow_short = st.checkbox("允许做空", value=False)
             max_short = st.number_input("每人最大空头股数", min_value=1, value=5, step=1,
                                         disabled=not allow_short)
@@ -551,13 +559,13 @@ def main() -> None:
             width="stretch",
         )
 
-    if run_clicked or "short_limit" not in st.session_state.get("sim_data", {}).get("params", {}):
+    if run_clicked or "fee_bps" not in st.session_state.get("sim_data", {}).get("params", {}):
         with st.spinner("正在运行金融仿真并构建数据表..."):
             st.session_state["sim_data"] = execute_simulation(
                 steps=int(steps),
                 num_agents=int(num_agents),
                 seed=int(seed),
-                signal_val=int(signal_val),
+                signal_val=0 if heterogeneous else int(signal_val),
                 initial_cash_cents=int(initial_cash_cents),
                 initial_shares=int(initial_shares),
                 initial_price_cents=int(initial_price_cents),
@@ -565,20 +573,23 @@ def main() -> None:
                 experiment_id=experiment_id.strip() or "baseline",
                 arrival_mode=arrival_mode,
                 rules=MarketRules(allow_short, int(max_short) if allow_short else 0,
-                                  int(price_limit_bps) if limit_enabled else None),
-                shock_start=int(shock_start),
+                                  int(price_limit_bps) if limit_enabled else None, int(fee_bps)),
+                shock_start=0 if heterogeneous else int(shock_start), heterogeneous=heterogeneous,
             )
 
     sim_data = st.session_state["sim_data"]
     params = sim_data["params"]
     band = params["price_limit_bps"]
     band_label = "不限幅" if band is None else f"±{band} 基点"
+    strategy_label = "四类异质策略" if params["heterogeneous"] else "随机与目标仓位策略"
+    fees = int(sim_data["orders"]["fee_cents"].sum())
     st.caption(
         f"当前结果：experiment_id=`{params['experiment_id']}` | "
         f"asset=`{params['asset_id']}` | steps={params['steps']} | "
         f"num_agents={params['num_agents']} | seed={params['seed']} | "
         f"signal={params['signal']} 百分点，自时点 {params['shock_start']} 起；"
-        f"入簿顺序 {params['arrival_mode']} | 空头上限 {params['short_limit']} 股 | {band_label}"
+        f"入簿顺序 {params['arrival_mode']} | 空头上限 {params['short_limit']} 股 | {band_label} | "
+        f"{strategy_label} | 单边费率 {params['fee_bps']} 基点 | 手续费账户 {fees} 分"
     )
 
     tab_overview, tab_accounts, tab_ledger = st.tabs(

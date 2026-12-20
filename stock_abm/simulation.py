@@ -10,6 +10,7 @@ from asset import Stock
 from config import ArrivalMode, Config, Environment, MarketRules
 from event import EventLog
 from market import Market
+from margin import MarginMarket
 from order import Action
 from strategy import DecisionView, RandomStrategy, RuleStrategy, Strategy
 
@@ -63,7 +64,8 @@ def run_simulation(
     ]
     stock = Stock(config.asset_id, config.initial_price_cents, config.num_agents * config.initial_shares)
     logger = EventLog(experiment_id)
-    market = Market(agents, stock, logger, rules=config.rules)
+    market_type = MarginMarket if config.rules.margin_bps is not None else Market
+    market = market_type(agents, stock, logger, rules=config.rules)
     # 各主体持有独立 NumPy 随机流。一个主体多抽一次随机数不会占用另一主体的序列。
     seeds = np.random.SeedSequence(config.seed).spawn(config.num_agents + 1)
     generators = {i: np.random.default_rng(seed) for i, seed in zip(agent_ids, seeds[:-1])}
@@ -76,11 +78,13 @@ def run_simulation(
 
     for _ in range(config.steps):
         environment = environment_at(market.time)
+        prices = tuple(state["price_cents"] for state in result.states[-5:])
         actions: dict[int, Action] = {}
         for agent in market.agents.values():
             view = DecisionView(
                 agent_id=agent.agent_id, cash_cents=agent.cash_cents, shares=agent.shares,
                 price_cents=stock.price_cents, time=market.time, environment=environment, rules=config.rules,
+                previous_price_cents=prices[-2] if len(prices) > 1 else None, recent_prices=prices,
             )
             actions[agent.agent_id] = agent.strategy.decide(view, generators[agent.agent_id])
         # 所有人提交决定后才开始撮合，后决策的主体看不到本步的成交。
