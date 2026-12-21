@@ -10,6 +10,7 @@ from matplotlib import font_manager, rc_context
 from matplotlib.axes import Axes
 from matplotlib.backends.backend_agg import FigureCanvasAgg
 from matplotlib.figure import Figure
+from matplotlib.patches import Rectangle
 from matplotlib.ticker import MaxNLocator
 
 from dataset import account_ids
@@ -220,6 +221,60 @@ def plot_sensitivity(output_dir: Path) -> Path:
             fig.text(.043, .10 - .05 * k, line, color=small, fontsize=9.8)
         path = output_dir / "sensitivity.png"
         canvas.print_figure(path, dpi=145)
+        return path
+
+
+def plot_accounts(output_dir: Path) -> Path:
+    """展示类期货中的方向混淆。每格同时标注实际笔数与该行比例。"""
+    data = pd.read_csv(output_dir / "confusion.csv").query("scenario == 'contract'")
+    scores = pd.read_csv(output_dir / "summary.csv").query("scenario == 'contract' and strategy == 'all'")
+    scores = scores.set_index("variant")
+    fonts = {item.name for item in font_manager.fontManager.ttflist}
+    font = next((name for name in ("Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC", "SimHei")
+                 if name in fonts), None)
+    ink, grey = "#162f46", "#48627a"
+    labels = ["卖出", "无方向", "买入"] if font else ["Sell", "No quote", "Buy"]
+    names = (["原账户字段", "拆开额度和保证金", "去掉规则和派生量"] if font else
+             ["Original", "Split both", "Without rule fields"])
+    n = int(scores.loc["joint", "seeds"])
+    with rc_context({"font.family": font or "DejaVu Sans"}):
+        fig = Figure(figsize=(13, 6.3), facecolor="white")
+        canvas = FigureCanvasAgg(fig)
+        axes = fig.subplots(1, 3)
+        fig.subplots_adjust(left=.073, right=.967, top=.685, bottom=.205, wspace=.26)
+        fig.text(.045, .897, "股票模型在类期货市场上把哪些方向判错了？" if font else
+                 "How stock models classify contract decisions", fontsize=19, weight="bold", color=ink)
+        fig.text(.045, .816, (f"{n} 个独立测试种子，每格给出决策次数和行内占比。纵向为实际申报，横向为模型预测。" if font else
+                 f"{n} test seeds. Rows show actual actions, columns show predictions. Cells show counts and row shares."),
+                 fontsize=11, color=grey)
+        for axis, variant, title in zip(axes, ("original", "joint", "plain"), names):
+            subset = data.loc[data.variant == variant]
+            axis.set_title(f"{title}    ·    Brier {scores.loc[variant, 'brier']:.4f}",
+                           color=ink, weight="bold", fontsize=11, pad=15)
+            for item in subset.itertuples():
+                i, j, rate = item.actual + 1, item.predicted + 1, item.row_rate
+                correct = i == j
+                base = (0.01, .39, .41) if correct else (.73, .26, .09)
+                alpha = .06 + .94 * rate
+                color = tuple(1 - alpha * (1 - v) for v in base)
+                axis.add_patch(Rectangle(
+                    (j - .485, i - .485), .97, .97, color=color, linewidth=0))
+                fg = "white" if rate > .65 else ink
+                axis.text(j, i - .095, f"{item.count:,}", fontsize=16, weight="bold", ha="center", va="center", color=fg)
+                axis.text(j, i + .18, f"{rate:.1%}", ha="center", va="center", color=fg, fontsize=10)
+            axis.set(xlim=(-.5, 2.5), ylim=(2.5, -.5))
+            axis.set_xticks(range(3), labels)
+            axis.set_yticks(range(3), labels)
+            axis.spines[:].set_visible(False)
+            axis.tick_params(length=0, pad=7, labelsize=10, colors=grey)
+        lines = (["绿色对角线为判断正确，橙色为判断错误。无方向包含持有和撤单。Brier 分数越低，三类概率的平均误差越小。",
+                  "占比按全部样本合并计算，与各个种子召回率的平均值略有不同。本图只涉及仿真申报，未使用真实行情。"] if font else
+                 ["Green cells are correct. Orange cells are errors. No quote includes holds and cancellations. Lower Brier is better.",
+                  "Rows pool all seeds. Percentages may differ from the mean recall across seeds. Simulation only."])
+        for k, line in enumerate(lines):
+            fig.text(.045, .096 - .05 * k, line, fontsize=10, color=grey)
+        path = output_dir / "accounts.png"
+        canvas.print_figure(path, dpi=130)
         return path
 
 

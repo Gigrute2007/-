@@ -2,7 +2,7 @@
 
 import argparse
 import json
-from dataclasses import asdict, replace
+from dataclasses import asdict, dataclass, replace
 from importlib.util import find_spec
 from pathlib import Path
 
@@ -211,6 +211,34 @@ def _score(y: np.ndarray, probabilities: np.ndarray) -> dict:
     }
 
 
+@dataclass(frozen=True)
+class DirectionRidge:
+    """三列独热目标的闭式岭回归。调用方只能传入所选训练行拟合。"""
+
+    mean: np.ndarray
+    scale: np.ndarray
+    weights: np.ndarray
+    intercept: np.ndarray
+
+    @classmethod
+    def fit(cls, observed: np.ndarray, sides: np.ndarray) -> "DirectionRidge":
+        if (not len(observed) or len(observed) != len(sides) or not np.isin(sides, [-1, 0, 1]).all()
+                or not np.isfinite(observed).all()):
+            raise ValueError("方向训练样本不完整")
+        mean, scale = observed.mean(axis=0), observed.std(axis=0)
+        scale = np.where(scale > 1e-12, scale, 1)
+        fit = (observed - mean) / scale
+        truth = np.eye(3)[sides.astype(int) + 1]
+        strength = .01 * len(fit)
+        weights = np.linalg.solve(fit.T @ fit + strength * np.eye(fit.shape[1]), fit.T @ truth)
+        return cls(mean, scale, weights, truth.mean(axis=0))
+
+    def predict(self, x: np.ndarray) -> np.ndarray:
+        z = (x - self.mean) / self.scale
+        scores = np.maximum(z @ self.weights + self.intercept, 0)
+        return scores / scores.sum(axis=1, keepdims=True)
+
+
 def baselines(data: pd.DataFrame, output: Path) -> None:
     """在固定划分上比较频率、惯性和闭式线性回归。禁止用测试标签拟合或选参。"""
     validate_samples(data)
@@ -220,7 +248,6 @@ def baselines(data: pd.DataFrame, output: Path) -> None:
         selected = data["train_" + pool]
         train = data.loc[selected]
         model = DirectionTable(train)
-        y_train = np.eye(3)[train.y_side.to_numpy(dtype=int) + 1]
         variants = {}
         for proportional in (True, False):
             for include_rules in (True, False):
@@ -228,16 +255,12 @@ def baselines(data: pd.DataFrame, output: Path) -> None:
                 frame = behavior_xy(data, proportional=proportional, include_rules=include_rules)[0]
                 x = frame.to_numpy(float)
                 observed = x[selected]
-                scale = observed.std(axis=0)
-                z = (x - observed.mean(axis=0)) / np.where(scale > 1e-12, scale, 1)
-                fit = z[selected]
-                # 三列独热目标的岭回归。截距为训练类别比例，固定惩罚强度，避免调试时使用测试标签。
-                strength = .01 * len(fit)
-                weights = np.linalg.solve(fit.T @ fit + strength * np.eye(fit.shape[1]), fit.T @ y_train)
-                scores = np.maximum(z @ weights + y_train.mean(axis=0), 0)
-                variants[key] = scores / scores.sum(axis=1, keepdims=True)
+                ridge = DirectionRidge.fit(observed, train.y_side.to_numpy())
+                variants[key] = ridge.predict(x)
                 # 分解截断、归一化之前的买卖得分差。只作诊断，不用于筛除测试样本或重拟合。
                 if key == "ratio_rules":
+                    z = (x - ridge.mean) / ridge.scale
+                    weights = ridge.weights
                     for scenario, group in data[data.split == "test"].groupby("scenario"):
                         target = x[group.index]
                         mean_z = z[group.index].mean(axis=0)

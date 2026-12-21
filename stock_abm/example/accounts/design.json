@@ -1,0 +1,105 @@
+{
+  "quick": false,
+  "train_seeds": [
+    300,
+    301,
+    302,
+    303,
+    304,
+    305,
+    306,
+    307,
+    308,
+    309,
+    310,
+    311
+  ],
+  "evaluation_seeds": [
+    400,
+    401,
+    402,
+    403,
+    404,
+    405,
+    406,
+    407,
+    408,
+    409,
+    410,
+    411,
+    412,
+    413,
+    414,
+    415,
+    416,
+    417,
+    418,
+    419
+  ],
+  "windows": {
+    "train": [
+      0,
+      60
+    ],
+    "evaluation": [
+      80,
+      100
+    ]
+  },
+  "stop_exclusive": true,
+  "scenarios": [
+    "seen",
+    "unseen",
+    "short_stock",
+    "contract"
+  ],
+  "variants": [
+    "original",
+    "sell_split",
+    "margin_split",
+    "joint",
+    "plain"
+  ],
+  "contrasts": [
+    [
+      "joint",
+      "original"
+    ],
+    [
+      "sell_split",
+      "original"
+    ],
+    [
+      "margin_split",
+      "original"
+    ],
+    [
+      "joint",
+      "sell_split"
+    ],
+    [
+      "joint",
+      "plain"
+    ]
+  ],
+  "primary": "contract mean Brier(original) - Brier(joint), paired by seed",
+  "bootstrap": {
+    "seed": 2026,
+    "draws": 5000
+  },
+  "save_runs": true,
+  "source_scenarios": [
+    "base",
+    "fee",
+    "tight"
+  ],
+  "source_rule": "one per training seed in cyclic order",
+  "model": "frozen multi-regime stock ridge, penalty=0.01*n",
+  "features": {
+    "x_position_after_sells": "position minus open sell orders, excluding short capacity",
+    "x_cash_less_orders": "ledger cash less order reserve, before margin",
+    "x_order_reserve": "cash reserved for outstanding orders, excluding margin",
+    "x_margin_used": "initial margin on settled positions at decision time"
+  },
+  "units": "money and marked quantities divided by initial personal equity"
+}
